@@ -472,7 +472,7 @@ def calendar_features(components):
         hour = (
             index.hour.to_numpy() + index.minute.to_numpy() / 60 + index.second.to_numpy() / 3600
         )
-        day = index.dayofyear.to_numpy()
+        day = index.day_of_year.to_numpy()
         values = {
             "hour": hour,
             "hour_sin": np.sin(2 * np.pi * hour / 24),
@@ -480,7 +480,7 @@ def calendar_features(components):
             "dayofyear": day,
             "dayofyear_sin": np.sin(2 * np.pi * (day - 1) / 365.2425),
             "dayofyear_cos": np.cos(2 * np.pi * (day - 1) / 365.2425),
-            "weekday": index.dayofweek.to_numpy(),
+            "weekday": index.day_of_week.to_numpy(),
             "month": index.month.to_numpy(),
         }
         matrix = np.column_stack([values[c] for c in components])

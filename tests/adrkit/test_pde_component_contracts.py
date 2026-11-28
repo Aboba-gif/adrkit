@@ -239,12 +239,12 @@ def test_general_state_functional_composition_and_projection(solver_calls):
     np.testing.assert_allclose(
         jvp @ cotangent, direction @ composed.vjp.vjp(at, cotangent), rtol=1e-13, atol=1e-14
     )
-    eps = 1e-6
-    difference = (
-        composed.predict.predict(at + eps * direction)
-        - composed.predict.predict(at - eps * direction)
-    ) / (2 * eps)
-    np.testing.assert_allclose(jvp, difference, rtol=2e-9, atol=2e-10)
+    # The load, state equation and observation are affine in these controls.
+    # Their difference across a unit step is exactly the directional derivative.
+    difference = composed.predict.predict(at + 0.5 * direction) - composed.predict.predict(
+        at - 0.5 * direction
+    )
+    np.testing.assert_allclose(jvp, difference, rtol=1e-13, atol=1e-14)
     solver_calls.clear()
     prediction = GridPrediction(solver, load, fit_observation)
     np.testing.assert_allclose(
