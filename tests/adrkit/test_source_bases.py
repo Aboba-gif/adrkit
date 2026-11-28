@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import adrkit.sources as source_module
+from adrkit.inverse.linalg import gram_root
 from adrkit.sources import (
     GaussianBasis,
     P1Basis,
@@ -107,6 +108,64 @@ def test_gaussian_basis_owns_centers_and_supports_constant_only():
     np.testing.assert_array_equal(constant.values([0.0, 2.0]), [[1.0], [1.0]])
     np.testing.assert_array_equal(constant.integrals([0.0, 0.5], [1.0, 2.0]), [[1.0], [1.5]])
     np.testing.assert_array_equal(constant.gram(0.0, 2.0), [[2.0]])
+
+
+@pytest.mark.parametrize("left,right", [(-7.0, -6.0), (6.0, 7.0)])
+def test_gaussian_tail_gram_with_constant_matches_quadrature(left, right):
+    from scipy.integrate import quad
+
+    basis = GaussianBasis([0.0], 1.0, time_unit="s")
+    area = quad(lambda t: np.exp(-0.5 * t**2), left, right, epsabs=0, epsrel=1e-13)[0]
+    square = quad(lambda t: np.exp(-(t**2)), left, right, epsabs=0, epsrel=1e-13)[0]
+    expected = [[right - left, area], [area, square]]
+    gram = basis.gram(left, right)
+    np.testing.assert_allclose(gram, expected, rtol=3e-14, atol=0)
+    root = gram_root(gram, basis.size)
+    np.testing.assert_allclose(root.T @ root, expected, rtol=3e-14, atol=0)
+
+
+@pytest.mark.parametrize("left", [-6.0, 0.5, 6.0])
+def test_gaussian_integrals_preserve_intervals_between_adjacent_floats(left):
+    right = np.nextafter(left, np.inf)
+    basis = GaussianBasis([0.0], 1.0, time_unit="s")
+    # На одном ulp плотность отличается от значения на левом конце на O(ulp).
+    values = np.array([1.0, np.exp(-0.5 * left**2)])
+    np.testing.assert_allclose(
+        basis.integrals(left, right), (right - left) * values, rtol=2e-14, atol=0
+    )
+    np.testing.assert_allclose(
+        basis.gram(left, right), (right - left) * np.outer(values, values), rtol=3e-14, atol=0
+    )
+
+
+def test_positive_gaussian_integral_deep_in_the_tail():
+    from scipy.integrate import quad
+
+    basis = GaussianBasis([0.0], 1.0, time_unit="s", include_constant=False)
+    left, right = 35.0, 35.0003
+    span = right - left
+    # Интегрируем отношение к плотности на левом конце на единичном отрезке.
+    mean_ratio = quad(lambda s: np.exp(-span * s * (left + span * s / 2)), 0, 1)[0]
+    expected = span * np.exp(-(left**2) / 2) * mean_ratio
+    np.testing.assert_allclose(basis.integrals(left, right), expected, rtol=3e-13, atol=0)
+
+
+@pytest.mark.parametrize("right_edge", [False, True])
+@pytest.mark.parametrize("length", [1e-6, 1.0 - np.nextafter(1.0, 0.0)])
+def test_p1_gram_on_short_endpoint_intervals(right_edge, length):
+    basis = P1Basis([0.0, 1.0], time_unit="s")
+    left, right = (1 - length, 1.0) if right_edge else (0.0, length)
+    h = right - left
+    area = np.array([h - h**2 / 2, h**2 / 2])
+    mixed = h**2 / 2 - h**3 / 3
+    expected = np.array([[h - h**2 + h**3 / 3, mixed], [mixed, h**3 / 3]])
+    if right_edge:
+        area, expected = area[::-1], expected[::-1, ::-1]
+    np.testing.assert_allclose(basis.integrals(left, right), area, rtol=2e-15, atol=0)
+    gram = basis.gram(left, right)
+    np.testing.assert_allclose(gram, expected, rtol=2e-15, atol=0)
+    root = gram_root(gram, basis.size)
+    np.testing.assert_allclose(root.T @ root, expected, rtol=2e-15, atol=0)
 
 
 def test_p1_integrals_and_gram_match_piecewise_quadrature_and_interval_loads():

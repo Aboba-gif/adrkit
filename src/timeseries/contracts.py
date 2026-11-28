@@ -357,7 +357,9 @@ def snapshot(value, *, dtype, shape, name):
     Parameters
     ----------
     value : array_like
-        Исходные значения или булева маска.
+        Исходные значения или булева маска. Во вещественных данных
+        значения под маской NumPy переходят в ``NaN``. Каждый элемент
+        массива статусов или логических признаков должен быть задан.
     dtype : data-type
         Тип выходного массива. Для float требуется вещественный числовой
         вход; для bool — булева маска.
@@ -373,14 +375,19 @@ def snapshot(value, *, dtype, shape, name):
         Независимый массив формы ``shape`` с типом ``dtype``; право записи
         нельзя включить обратно.
     """
-    array = np.asarray(value)
+    array = np.ma.asarray(value)
     if dtype is float and array.dtype.kind not in "buif":
         raise DataContractError(f"{name}: real numeric values required")
     if dtype is bool and array.dtype != np.dtype(bool):
         raise DataContractError(f"{name}: boolean mask required")
     if array.shape != shape:
         raise DataContractError(f"{name}: expected shape {shape}, got {array.shape}")
-    array = np.asarray(array, dtype=dtype)
+    if dtype is float:
+        array = array.astype(float, copy=False).filled(np.nan)
+    else:
+        if np.ma.is_masked(array):
+            raise DataContractError(f"{name}: masked entries are undefined")
+        array = np.asarray(array, dtype=dtype)
     # Буфер bytes не позволяет снова включить запись в массив.
     return np.frombuffer(array.tobytes(), dtype=array.dtype).reshape(shape)
 
@@ -462,21 +469,23 @@ class SourceProvenance:
     byte_count: int
 
 
+def _panel_grid(layout):
+    """Построить сетку с постоянным физическим шагом в объявленной зоне панели."""
+    start, stop = (clock_timestamp(layout[key], layout) for key in ("start", "stop"))
+    zone = start.tz
+    if zone is not None:
+        start, stop = start.tz_convert("UTC"), stop.tz_convert("UTC")
+    grid = pd.date_range(start, stop, freq=pd.Timedelta(layout["frequency"]), inclusive="left")
+    return grid if zone is None else grid.tz_convert(zone)
+
+
 def _layout(record):
     """Проверить временную сетку записи и вернуть форму её панели."""
     if not isinstance(record.spec, PanelSpec):
         raise DataContractError("layout requires PanelSpec")
     spec = record.spec.to_dict()
-    times = tuple(record.times)
-    expected = tuple(
-        pd.date_range(
-            clock_timestamp(spec["start"], spec),
-            clock_timestamp(spec["stop"], spec),
-            freq=spec["frequency"],
-            inclusive="left",
-        )
-    )
-    if times != expected:
+    times = tuple(_panel_grid(spec))
+    if tuple(record.times) != times:
         raise DataContractError("times differ from explicit panel grid")
     object.__setattr__(record, "times", times)
     return (len(times), len(spec["sites"]), len(spec["channels"]))
@@ -886,13 +895,13 @@ def result_from_inputs(inputs, prediction, *, availability=None, status=None, un
     """
     if not isinstance(inputs, MaskedInputs):
         raise DataContractError("prediction requires MaskedInputs, never panel/truth")
-    raw = np.asarray(prediction)
+    raw = np.ma.asarray(prediction)
     if raw.shape != inputs.values.shape or raw.dtype.kind not in "buif":
         raise DataContractError(
             "prediction requires real numeric values with the input panel shape"
         )
     if availability is None:
-        availability = np.isfinite(raw)
+        availability = np.isfinite(raw).filled(False)
     if status is None:
         status = np.where(
             inputs.visible, "observed", np.where(availability, "imputed", "unavailable")

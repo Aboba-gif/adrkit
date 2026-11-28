@@ -124,9 +124,11 @@ def build_data(specs, *, panel_spec, anchor=None) -> DataSource:
     for source in data:
         if not Path(source["path"]).is_absolute() and anchor is None:
             raise DataContractError("relative source path requires explicit anchor")
-        for key in ("clock", "calendar", "timezone", "frequency", "origin"):
+        for key in ("clock", "calendar", "timezone", "origin"):
             if source["time"][key] != layout[key]:
                 raise DataContractError(f"source/panel {key} mismatch; no implicit conversion")
+        if pd.Timedelta(source["time"]["frequency"]) != pd.Timedelta(layout["frequency"]):
+            raise DataContractError("source/panel frequency mismatch; no implicit conversion")
         if source["site"]["kind"] == "fixed" and source["site"]["id"] not in layout["sites"]:
             raise DataContractError("source site not in panel")
         for channel, unit in source["units"].items():
@@ -183,6 +185,7 @@ def load_sources(specs, *, panel_spec, anchor=None):
         QuarantinedValue,
         RowLocator,
         SourceProvenance,
+        _panel_grid,
         clock_timestamp,
     )
 
@@ -191,7 +194,7 @@ def load_sources(specs, *, panel_spec, anchor=None):
     start, stop = (clock_timestamp(layout[k], layout) for k in ("start", "stop"))
     step = pd.Timedelta(layout["frequency"])
     origin = clock_timestamp(layout["origin"], layout)
-    grid = pd.date_range(start, stop, freq=step, inclusive="left")
+    grid = _panel_grid(layout)
     site_index = {site: i for i, site in enumerate(layout["sites"])}
     channel_index = {channel: i for i, channel in enumerate(layout["channels"])}
     shape = (len(grid), len(site_index), len(channel_index))

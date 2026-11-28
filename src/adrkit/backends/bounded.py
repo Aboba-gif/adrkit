@@ -6,6 +6,7 @@ from operator import index
 import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import splu
+from adrkit._numeric import real_array
 from adrkit.coefficients import (
     ADRUnits,
     ReactionLaw,
@@ -530,11 +531,14 @@ class BoundedResidual:
         variable_transport = self._variable_fields and self.boundary_condition != "neumann"
         return (self._step_cache_operator if variable_transport else self.operator).copy()
 
-    def transport_derivatives(self, *, zero_velocity_signs=None):
+    def transport_derivatives(self, *, velocity=None, zero_velocity_signs=None):
         r"""Построить производные пространственного оператора переноса.
 
         Parameters
         ----------
+        velocity : array_like, shape (2,), optional
+            Скорость, в которой вычисляются производные. По умолчанию
+            используется скорость модели при сборке сетки.
         zero_velocity_signs : tuple of {None, -1, 1} or None, optional
             Знаки односторонних ветвей для нулевых компонент скорости,
             в порядке x, y. Для ненулевой компоненты знак определяется
@@ -569,7 +573,12 @@ class BoundedResidual:
             for value in signs
         ):
             raise ValueError("zero_velocity_signs must give None, -1 or 1 for each axis")
-        velocity = self._constant_transport[1]
+        if velocity is None:
+            velocity = self._constant_transport[1]
+        else:
+            velocity = real_array(velocity, name="velocity")
+            if velocity.shape != (2,):
+                raise ValueError("velocity must give one component per axis")
         branches = []
         for value, sign in zip(velocity, signs):
             if value == 0 and sign is None:
@@ -768,6 +777,8 @@ class BoundedSolver(BoundedResidual):
     Notes
     -----
     Для постоянной линейной модели используется одно разложение LU.
+    Неконечная правая часть, неконечное решение или превышение
+    residual_tolerance на линейном шаге приводят к RuntimeError с индексом шага.
     Нелинейные шаги решаются методом Ньютона с уменьшением длины шага.
     Настройки initial_guess должны оставаться неизменными во время
     использования решателя и его снимков.
@@ -818,7 +829,7 @@ class BoundedSolver(BoundedResidual):
         Parameters
         ----------
         controls : array_like, shape (nt+1,)
-            Конечные интенсивности в единицах концентрация·длина²/время;
+            Конечные интенсивности без пропусков в единицах концентрация·длина²/время;
             компонент ноль проверяется, но в шагах не используется.
 
         Returns
@@ -828,11 +839,7 @@ class BoundedSolver(BoundedResidual):
         """
         if self.load is None:
             raise CapabilityError("No point source configured; use solve_forcing")
-        if np.iscomplexobj(controls):
-            raise ValueError("Controls must be real")
-        controls = np.asarray(controls, dtype=float)
-        if controls.shape != self.times.shape or not np.isfinite(controls).all():
-            raise ValueError("One finite control value per state time node is required.")
+        controls = self._control_array(controls)
         return self._solve_steps(lambda n: self.dt * self.load * controls[n])
 
     def solve_forcing(self, forcing):
@@ -841,7 +848,7 @@ class BoundedSolver(BoundedResidual):
         Parameters
         ----------
         forcing : array_like, shape (nt+1, size)
-            Конечные нагрузки в единицах концентрация/время; строка ноль
+            Конечные нагрузки без пропусков в единицах концентрация/время; строка ноль
             не используется.
 
         Returns
@@ -852,11 +859,15 @@ class BoundedSolver(BoundedResidual):
         forcing = self._forcing_array(forcing)
         return self._solve_steps(lambda n: self.dt * forcing[n])
 
+    def _control_array(self, controls):
+        controls = real_array(controls, name="Controls")
+        if controls.shape != self.times.shape:
+            raise ValueError("One finite control value per state time node is required.")
+        return controls
+
     def _forcing_array(self, forcing):
-        if np.iscomplexobj(forcing):
-            raise ValueError("Forcing must be real")
-        forcing = np.asarray(forcing, dtype=float)
-        if forcing.shape != (self.nt + 1, self.size) or not np.isfinite(forcing).all():
+        forcing = real_array(forcing, name="Forcing")
+        if forcing.shape != (self.nt + 1, self.size):
             raise ValueError("Forcing must be finite with shape (nt+1, size)")
         return forcing
 
@@ -867,11 +878,24 @@ class BoundedSolver(BoundedResidual):
         total_iterations = 0
         for n in range(self.nt):
             matrix = self._base_at(n)
-            rhs = states[n] + contribution(n + 1)
+            with np.errstate(over="ignore", invalid="ignore"):
+                rhs = states[n] + contribution(n + 1)
+            if not np.isfinite(rhs).all():
+                raise RuntimeError(
+                    f"State solve failed at time step {n}: non-finite right-hand side"
+                )
             scale = 1 + np.linalg.norm(rhs, np.inf)
             if self.linear_lu is not None:
                 state = self.linear_lu.solve(rhs)
-                scaled = np.linalg.norm(matrix @ state - rhs, np.inf) / scale
+                if not np.isfinite(state).all():
+                    raise RuntimeError(f"Linear solve failed at time step {n}: non-finite state")
+                with np.errstate(over="ignore", invalid="ignore"):
+                    scaled = np.linalg.norm(matrix @ state - rhs, np.inf) / scale
+                if not np.isfinite(scaled) or scaled > self.residual_tolerance:
+                    raise RuntimeError(
+                        f"Linear solve failed at time step {n}: scaled residual {scaled}, "
+                        f"tolerance {self.residual_tolerance}"
+                    )
             else:
                 if self.initial_guess is None:
                     state = states[n].copy()
@@ -937,11 +961,7 @@ class BoundedSolver(BoundedResidual):
         """
         if self.load is None:
             raise CapabilityError("No point source configured; use tangent_forcing")
-        if np.iscomplexobj(controls):
-            raise ValueError("Control directions must be real")
-        controls = np.asarray(controls, dtype=float)
-        if controls.shape != self.times.shape or not np.isfinite(controls).all():
-            raise ValueError("One finite direction per state time node is required.")
+        controls = self._control_array(controls)
         states = np.zeros_like(forward.states)
         for n in range(self.nt):
             rhs = states[n] + self.dt * self.load * controls[n + 1]
@@ -995,13 +1015,8 @@ class BoundedSolver(BoundedResidual):
         """
         if self.load is None:
             raise CapabilityError("No point source configured; use adjoint_forcing")
-        if np.iscomplexobj(state_derivative):
-            raise ValueError("State cotangent must be real")
-        state_derivative = np.asarray(state_derivative, dtype=float)
-        if (
-            state_derivative.shape != forward.states.shape
-            or not np.isfinite(state_derivative).all()
-        ):
+        state_derivative = real_array(state_derivative, name="State cotangent")
+        if state_derivative.shape != forward.states.shape:
             raise ValueError("State cotangent must match the trajectory.")
         lam = state_derivative[-1].copy()
         gradient = np.zeros(self.nt + 1)

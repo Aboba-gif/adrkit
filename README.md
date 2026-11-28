@@ -21,6 +21,48 @@ python -m venv .venv
 Для разработки и запуска тестов вместо `"."` установите `".[test]"`.
 Команды ниже используют `python` из выбранного окружения.
 
+## Диффузия от точечного источника
+
+В квадрате с непроницаемой границей вещество поступает в центр с интенсивностью
+2 единицы массы в час. Начальная концентрация, скорость и потери равны нулю.
+Через час пространственный интеграл концентрации должен быть равен 2.
+
+```pycon
+>>> from adrkit.backends.bounded import BoundedSolver
+>>> model = dict(diffusion=0.1, velocity=(0.0, 0.0), linear_loss=0.0,
+...              initial_state=0.0, horizon=1.0, source_position=(0.0, 0.0),
+...              boundary_condition="neumann")
+>>> solver = BoundedSolver(model, half_width=1.0, interior_points=3, time_steps=2)
+>>> solution = solver.solve_controls([0.0, 2.0, 2.0])
+>>> mass = solver.spatial_quadrature_weights @ solution.states[-1]
+>>> print(f"{mass:.6f}")
+2.000000
+
+```
+
+## Заполнение пропуска в часовом ряду
+
+В CSV приведены три измерения температуры с шагом один час. Скроем измерение
+в 09:00, восстановим его по соседним часам и сравним с записью в файле.
+Для своего файла передайте путь в `pd.read_csv` вместо потока `csv`.
+
+```pycon
+>>> from io import StringIO
+>>> import pandas as pd
+>>> from timeseries.numerics import fill_linear
+>>> csv = StringIO("hour,temperature\n08:00,8.0\n09:00,11.0\n10:00,12.0\n")
+>>> temperature = pd.read_csv(csv, index_col="hour")["temperature"]
+>>> visible = temperature.copy()
+>>> visible.loc["09:00"] = float("nan")
+>>> filled, _ = fill_linear(visible.to_numpy())
+>>> predicted, measured = filled[1], temperature.loc["09:00"]
+>>> print(f"09:00 — оценка {predicted:.1f} °C, наблюдение {measured:.1f} °C")
+09:00 — оценка 10.0 °C, наблюдение 11.0 °C
+
+```
+
+## Вычисления на GPU
+
 Для вычислений CUDA 13 можно установить `".[cuda13]"`; этот дополнительный
 набор включает CuPy и пользовательские библиотеки CUDA. Обычная установка
 не требует видеокарты и не импортирует CuPy. Другие совместимые сборки CuPy

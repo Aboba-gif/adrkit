@@ -70,26 +70,35 @@ class Metric:
 
         Notes
         -----
+        Пары, в которых хотя бы одно значение скрыто маской NumPy, исключаются.
+        При отсутствии доступных пар возвращается ``None``.
         Перед вызовом ``calculate`` оба вектора копируются и закрываются для записи.
         Исходные массивы не передаются пользовательской функции.
         """
-        vectors = []
-        for name, value in (("target", target), ("prediction", prediction)):
-            raw = np.asarray(value)
+        target, prediction = np.ma.asarray(target), np.ma.asarray(prediction)
+        for name, raw in (("target", target), ("prediction", prediction)):
             if raw.ndim != 1 or raw.dtype.kind not in "fiu":
                 raise DataContractError(f"metric {name} must be a real vector")
-            vector = np.array(raw, dtype=float, copy=True)
+        if target.shape != prediction.shape:
+            raise DataContractError("metric target/prediction shape mismatch")
+        available = ~(np.ma.getmaskarray(target) | np.ma.getmaskarray(prediction))
+        if not available.any():
+            return None
+        vectors = []
+        for name, raw in (("target", target), ("prediction", prediction)):
+            vector = raw.data[available].astype(float, copy=False)
             if not np.isfinite(vector).all():
                 raise DataContractError(f"metric {name} must be finite")
             vector.setflags(write=False)
             vectors.append(vector)
-        if vectors[0].shape != vectors[1].shape:
-            raise DataContractError("metric target/prediction shape mismatch")
-        if not vectors[0].size:
-            return None
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-            value = np.asarray(self.calculate(*vectors))
-        if value.ndim != 0 or value.dtype.kind not in "fiu" or not np.isfinite(value):
+            value = np.ma.asarray(self.calculate(*vectors))
+        if (
+            value.ndim != 0
+            or value.dtype.kind not in "fiu"
+            or np.ma.is_masked(value)
+            or not np.isfinite(value)
+        ):
             raise DataContractError(f"metric {self.name} must return a finite real scalar")
         result = float(value)
         if not np.isfinite(result):

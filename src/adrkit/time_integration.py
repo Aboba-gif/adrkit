@@ -8,6 +8,8 @@ import numpy as np
 from scipy import sparse
 from scipy.special import exprel, gammainc, gammaln, hyp1f1
 
+from ._numeric import _contains_masked_values
+
 
 def _scalar(value, name, *, nonnegative=False, positive=False):
     raw = np.asarray(value)
@@ -39,6 +41,8 @@ def _readonly(value, xp):
 
 
 def _owned(value, name, *, shape=None, nonnegative=False, xp=np):
+    if _contains_masked_values(value):
+        raise ValueError(f"{name} contains masked values")
     raw = xp.asarray(value)
     if raw.dtype.kind not in "iuf" or not xp.isfinite(raw).all():
         raise ValueError(f"{name} must contain finite real values")

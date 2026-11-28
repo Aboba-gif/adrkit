@@ -9,7 +9,7 @@ from .contracts import (
     DataContractError,
     MaskedInputs,
     PanelSpec,
-    clock_timestamp,
+    _panel_grid,
     snapshot,
     strings,
 )
@@ -75,23 +75,12 @@ class FeatureValues:
             raise DataContractError("one explicit unit per feature is required")
         if self.context not in ("retrospective", "causal"):
             raise DataContractError("feature context must be retrospective or causal")
-        times = tuple(self.times)
         layout = self.panel_spec.to_dict()
-        expected = tuple(
-            pd.date_range(
-                clock_timestamp(layout["start"], layout),
-                clock_timestamp(layout["stop"], layout),
-                freq=layout["frequency"],
-                inclusive="left",
-            )
-        )
-        if times != expected:
+        times = tuple(_panel_grid(layout))
+        if tuple(self.times) != times:
             raise DataContractError("feature times must match the declared panel grid")
         shape = (len(times), len(layout["sites"]), len(names))
-        raw = np.asarray(self.values)
-        if raw.shape != shape or raw.dtype.kind not in "buif":
-            raise DataContractError(f"features require real numeric values with shape {shape}")
-        values = snapshot(raw, dtype=float, shape=shape, name="features")
+        values = snapshot(self.values, dtype=float, shape=shape, name="features")
         if np.isinf(values).any():
             raise DataContractError(
                 "feature values must be finite or explicitly unavailable (NaN)"
@@ -231,8 +220,8 @@ def feature_from_function(*, names, units, transform, uses_future=None):
         Различные имена и по одной буквальной единице на каждый признак.
     transform : callable
         Принимает ``MaskedInputs`` и возвращает вещественный массив
-        (n_times, n_sites, len(``names``)) в исходном порядке. ``NaN`` означает
-        недоступный признак.
+        (n_times, n_sites, len(``names``)) в исходном порядке. Значения под маской
+        NumPy и ``NaN`` обозначают недоступный признак.
     uses_future : bool or None, optional
         Объявленная зависимость от будущих входов. Для ``causal`` требуется
         ``False``; ``None`` означает неизвестную зависимость.

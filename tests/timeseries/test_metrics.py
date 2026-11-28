@@ -139,7 +139,20 @@ def test_callback_arrays_cannot_contaminate_later_metrics_or_originals():
     assert report["rmse"] == 1 and pop.truth.values[1, 0, 0] == -7
 
 
-@pytest.mark.parametrize("value", [np.inf, np.nan, 1j, [1], True])
+def test_metric_set_scores_only_pairs_visible_in_both_vectors():
+    target = np.ma.array([3, 100, 8], mask=[False, True, False])
+    prediction = np.ma.array([4.0, 0.0, np.inf], mask=[False, False, True])
+    assert build_metrics().score(target, prediction) == {"rmse": 1.0, "mae": 1.0, "bias": 1.0}
+
+
+def test_no_overlapping_unmasked_values_skips_metric_callback():
+    metric = metric_from_function("custom", lambda *_: pytest.fail("no pairs"), unit="1")
+    target = np.ma.array([1.0, 2.0], mask=[True, False])
+    prediction = np.ma.array([1.0, 2.0], mask=[False, True])
+    assert metric.score(target, prediction) is None
+
+
+@pytest.mark.parametrize("value", [np.inf, np.nan, 1j, [1], True, np.ma.array(7.0, mask=True)])
 def test_invalid_callback_scalar_rejected(value):
     metric = metric_from_function("invalid", lambda *_: value, unit="1")
     with pytest.raises(DataContractError, match="finite real scalar"):

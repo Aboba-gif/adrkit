@@ -5,10 +5,12 @@ from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 
-from timeseries.contracts import DataContractError, DuplicateObservationError
+from timeseries.contracts import DataContractError, DuplicateObservationError, conceal
 from timeseries.data import build_data
+from timeseries.features import calendar_features
 
 
 @pytest.mark.parametrize("shards", [1, 3, 7])
@@ -46,6 +48,38 @@ def test_inert_data_builder_reads_current_csv_and_keeps_its_own_spec(csv_case):
     result = assembly.load()
     assert result.panel.values[0, 1, 0] == 2.0
     assert assembly.specs[0].to_dict()["units"]["x"] == "ug/m3"
+
+
+@pytest.mark.parametrize("frequency", ["1D", "24h", "1 days 00:00:00"])
+def test_daily_csv_uses_elapsed_hours_over_dst(csv_case, frequency):
+    specs, panel = csv_case()
+    clock = dict(
+        clock="localized", timezone="Europe/Berlin", origin="2025-03-29", frequency=frequency
+    )
+    panel.update(clock, sites=["A"], start="2025-03-29", stop="2025-04-01 01:00")
+    specs[0]["time"].update(clock)
+    specs[0]["time"]["frequency"] = "24h"
+    dates = ["2025-03-29 00:00:00", "2025-03-30 00:00:00", "2025-03-31 01:00:00"]
+    with Path(specs[0]["path"]).open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["time", "site", "value"])
+        writer.writerows((date, "A", value) for value, date in enumerate(dates))
+    loaded = build_data(specs, panel_spec=panel).load().panel
+    assert [stamp.strftime("%Y-%m-%d %H:%M:%S") for stamp in loaded.times] == dates
+    assert loaded.times[2] - loaded.times[1] == pd.Timedelta(hours=24)
+    np.testing.assert_array_equal(loaded.values[:, 0, 0], [0, 1, 2])
+    empty = np.zeros_like(loaded.original_observed)
+    masked, _ = conceal(
+        loaded,
+        artificial_mask=empty,
+        mit_mask=empty,
+        protocol_id="dst",
+        population_id="daily",
+        population_kind="export",
+    )
+    np.testing.assert_array_equal(
+        calendar_features(["hour"]).transform(masked).values[:, 0, 0], [0, 0, 1]
+    )
 
 
 @pytest.mark.parametrize("failure", ["duplicate_id", "units", "clock", "unknown"])

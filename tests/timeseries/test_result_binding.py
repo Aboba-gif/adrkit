@@ -133,6 +133,31 @@ def test_visible_changes_and_false_observed_status_are_not_repaired():
         result_from_inputs(pop.inputs, panel.values, status=np.full(panel.values.shape, "imputed"))
 
 
+def test_masked_prediction_cannot_reach_bound_metric():
+    panel, pop = population()
+    prediction = np.ma.array(panel.values.copy(), mask=False)
+    prediction.data[0, 0, 0] = 100
+    prediction.mask[0, 0, 0] = True
+    result = result_from_inputs(pop.inputs, prediction)
+    assert np.isnan(result.prediction[0, 0, 0])
+    assert result.status[0, 0, 0] == "unavailable"
+    report = evaluate_metrics(pop.truth, result)
+    temperature = report["by_channel"][0]
+    assert temperature["scored"] == 7 and temperature["rmse"] == 0
+    with pytest.raises(DataContractError, match="inconsistent"):
+        result_from_inputs(
+            pop.inputs, prediction, availability=np.ones(prediction.shape, dtype=bool)
+        )
+
+
+def test_explicit_availability_must_be_known_at_every_position():
+    panel, pop = population()
+    availability = np.ma.array(np.ones(panel.values.shape, dtype=bool), mask=False)
+    availability.mask[0, 0, 0] = True
+    with pytest.raises(DataContractError, match="availability"):
+        result_from_inputs(pop.inputs, panel.values, availability=availability)
+
+
 @pytest.mark.parametrize("record", ["panel", "inputs", "truth", "result", "uncertainty"])
 def test_complex_values_are_rejected_before_float_cast(record):
     panel, pop = population()

@@ -8,7 +8,7 @@ import json
 from operator import index
 
 import numpy as np
-from scipy.special import erf
+from scipy.special import erf, erfcx
 
 from adrkit.coefficients import is_scalar_constant
 from adrkit.spaces import matrix_map
@@ -23,6 +23,42 @@ def _integration_endpoints(left, right):
     if not np.isfinite(left).all() or not np.isfinite(right).all() or np.any(left > right):
         raise ValueError("Integration endpoints must be finite and ordered")
     return left, right
+
+
+def _gaussian_integrals(left, right, centers, width):
+    """Интегралы ненормированных гауссиан, включая хвосты и короткие интервалы."""
+    left, right = left[..., None], right[..., None]
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        start, stop = (left - centers) / width, (right - centers) / width
+        span = np.broadcast_to(right - left, start.shape)
+        half = span / width * 0.5
+        near, far = np.maximum(start, -stop), np.maximum(stop, -start)
+        crosses_center = near < 0
+        # Для интервала через центр значения erf имеют разные знаки.
+        areas = np.empty_like(start)
+        scale = np.sqrt(2.0)
+        central = erf(stop[crosses_center] / scale) - erf(start[crosses_center] / scale)
+        areas[crosses_center] = width * (np.sqrt(np.pi / 2) * central)
+
+        # В одном хвосте вычитаем дополнения erfc. Выносим exp(-near²/2),
+        # а разность показателей считаем по длине интервала: (far²-near²)/2.
+        tail = ~crosses_center
+        x, h = near[tail], half[tail]
+        scaled_tail = erfcx(x / scale)
+        log_ratio = np.log(erfcx(far[tail] / scale) / scaled_tail) - 2 * h * (x + h)
+        log_area = np.log(width) + 0.5 * np.log(np.pi / 2) - 0.5 * x**2
+        areas[tail] = np.exp(log_area + np.log(scaled_tail) + np.log(-np.expm1(log_ratio)))
+        areas[np.isposinf(near)] = 0.0
+
+        # Для почти совпадающих концов значения специальных функций могут округлиться
+        # одинаково. Усредняем ряд плотности в середине по [-h, h] до порядка 4.
+        middle = start + half
+        narrow = half * (1 + np.abs(middle)) <= 0.005
+        h, m = half[narrow], middle[narrow]
+        h2, mh2 = h**2, (m * h) ** 2
+        mean = 1 + (mh2 - h2) / 6 + (mh2**2 - 6 * mh2 * h2 + 3 * h2**2) / 120
+        areas[narrow] = np.exp(np.log(span[narrow]) - 0.5 * m**2) * mean
+    return np.where(left == right, 0.0, areas)
 
 
 @dataclass(frozen=True, init=False)
@@ -116,15 +152,7 @@ class GaussianBasis:
             Интегралы в time_unit; последняя ось следует функциям базиса.
         """
         left, right = _integration_endpoints(left, right)
-        scale = np.sqrt(2) * self.width
-        values = (
-            self.width
-            * np.sqrt(np.pi / 2)
-            * (
-                erf((right[..., None] - self.centers) / scale)
-                - erf((left[..., None] - self.centers) / scale)
-            )
-        )
+        values = _gaussian_integrals(left, right, self.centers, self.width)
         if self.include_constant:
             values = np.concatenate(((right - left)[..., None], values), axis=-1)
         return values
@@ -152,19 +180,12 @@ class GaussianBasis:
         if left.ndim or right.ndim:
             raise ValueError("Gram endpoints must be scalars")
         centers = self.centers
-        difference = centers[:, None] - centers[None, :]
         midpoints = centers[:, None] / 2 + centers[None, :] / 2
-        products = GaussianBasis(
-            midpoints.ravel(),
-            self.width / np.sqrt(2),
-            time_unit=self.time_unit,
-            include_constant=False,
-        )
+        separation = (centers[:, None] / 2 - centers[None, :] / 2) / self.width
+        products = _gaussian_integrals(left, right, midpoints, self.width / np.sqrt(2))
         result = np.empty((self.size, self.size))
         offset = int(self.include_constant)
-        result[offset:, offset:] = np.exp(
-            -(difference**2) / (4 * self.width**2)
-        ) * products.integrals(left, right).reshape(midpoints.shape)
+        result[offset:, offset:] = np.exp(-(separation**2)) * products
         if self.include_constant:
             result[:, 0] = result[0, :] = self.integrals(left, right)
         return result
@@ -334,11 +355,11 @@ class P1Basis:
             Безразмерные значения; столбцы следуют узлам базиса.
         """
         times, knots, indices = self._intervals(times)
-        fraction = (times - knots[indices]) / (knots[indices + 1] - knots[indices])
+        lengths = knots[indices + 1] - knots[indices]
         values = np.zeros((len(times), self.size))
         rows = np.arange(len(times))
-        values[rows, indices] = 1 - fraction
-        values[rows, indices + 1] = fraction
+        values[rows, indices] = (knots[indices + 1] - times) / lengths
+        values[rows, indices + 1] = (times - knots[indices]) / lengths
         return values
 
     def derivatives(self, times):
@@ -387,9 +408,9 @@ class P1Basis:
         for j, (start, end) in enumerate(zip(knots[:-1], knots[1:])):
             a, b = np.clip(left, start, end), np.clip(right, start, end)
             width = b - a
-            fraction = ((a - start) + (b - start)) / (2 * (end - start))
-            result[..., j] += width * (1 - fraction)
-            result[..., j + 1] += width * fraction
+            length = end - start
+            result[..., j] += width * (0.5 * ((end - a) / length + (end - b) / length))
+            result[..., j + 1] += width * (0.5 * ((a - start) / length + (b - start) / length))
         return result
 
     def gram(self, left, right):
@@ -412,15 +433,16 @@ class P1Basis:
         for j, (start, end) in enumerate(zip(self._knots[:-1], self._knots[1:])):
             a, b = max(float(left), start), min(float(right), end)
             if a < b:
-                x, y = (a - start) / (end - start), (b - start) / (end - start)
-                first = y - x
-                second = (y**2 - x**2) / 2
-                third = (y**3 - x**3) / 3
-                result[j, j] += (end - start) * (first - 2 * second + third)
-                result[j + 1, j + 1] += (end - start) * third
-                mixed = (end - start) * (second - third)
-                result[j, j + 1] += mixed
-                result[j + 1, j] += mixed
+                values_a = np.array([end - a, a - start]) / (end - start)
+                values_b = np.array([end - b, b - start]) / (end - start)
+                pair_sum = values_a + values_b
+                # Точный интеграл произведений линейных функций через значения на концах.
+                local = (
+                    np.outer(values_a, values_a)
+                    + np.outer(values_b, values_b)
+                    + np.outer(pair_sum, pair_sum)
+                ) / 6
+                result[j : j + 2, j : j + 2] += (b - a) * local
         return result
 
     def to_record(self):

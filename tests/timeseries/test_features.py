@@ -122,6 +122,30 @@ def test_poisoned_hidden_truth_cannot_change_features():
     np.testing.assert_array_equal(features.transform(a).values, features.transform(b).values)
 
 
+def test_masked_integer_feature_remains_unavailable():
+    _, masked, _ = inputs()
+    values = np.ma.array(np.full((*masked.values.shape[:2], 1), 100), mask=False)
+    values.mask[2, 0, 0] = True
+    custom = feature_from_function(names=["external"], units=["1"], transform=lambda _: values)
+    result = custom.transform(masked)
+    np.testing.assert_array_equal(result.availability, ~values.mask)
+    assert np.isnan(result.values[2, 0, 0])
+    np.testing.assert_array_equal(result.values[result.availability], 100)
+
+
+def test_equivalent_instants_use_the_declared_zone_for_calendar_features():
+    dates = dict(start="2025-01-06", stop="2025-01-06 03:00", timezone="Europe/Moscow")
+    panel, masked, _ = inputs(**dates)
+    utc = tuple(stamp.tz_convert("UTC") for stamp in panel.times)
+    for record in (replace(panel, times=utc), replace(masked, times=utc)):
+        assert str(record.times[0].tz) == "Europe/Moscow"
+    output = calendar_features(["hour", "weekday", "dayofyear"]).transform(
+        replace(masked, times=utc)
+    )
+    np.testing.assert_array_equal(output.values[:, 0, :], [[0, 0, 6], [1, 0, 6], [2, 0, 6]])
+    assert str(replace(output, times=utc).times[0].tz) == "Europe/Moscow"
+
+
 def test_leads_and_unknown_callbacks_fail_causal_preflight():
     _, masked, _ = inputs()
     calls = []

@@ -1,5 +1,7 @@
 """Начальные данные, условия Неймана и производные разностной ADR."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from scipy import sparse
@@ -54,6 +56,61 @@ def test_neumann_source_must_map_to_a_strictly_interior_node():
             time_steps=1,
             domain=(0.0, 1.0, 0.0, 1.0),
         )
+
+
+def test_linear_solver_checks_achieved_residual_against_the_requested_tolerance():
+    solver = BoundedSolver(
+        model(diffusion=1e6, velocity=(0.0, 0.0), horizon=1.0, initial_state=1.0),
+        interior_points=5,
+        time_steps=1,
+        residual_tolerance=1e-11,
+    )
+    rhs = solver.initial_state
+    state = solver.linear_lu.solve(rhs)
+    residual = np.linalg.norm(solver.base_matrix @ state - rhs, np.inf)
+    scaled = residual / (1 + np.linalg.norm(rhs, np.inf))
+    forcing = np.zeros((2, solver.size))
+    if scaled > solver.residual_tolerance:
+        with pytest.raises(RuntimeError, match="time step 0: scaled residual"):
+            solver.solve_forcing(forcing)
+    else:
+        # A more accurate LU on another backend may satisfy the requested tolerance.
+        assert solver.solve_forcing(forcing).max_scaled_residual == pytest.approx(scaled, abs=0)
+
+
+def test_linear_solver_fails_when_the_point_load_overflows_the_rhs():
+    solver = BoundedSolver(
+        model(diffusion=1.0, horizon=1.0, source_position=(0.0, 0.0)),
+        interior_points=5,
+        time_steps=1,
+    )
+    with pytest.raises(RuntimeError, match="time step 0: non-finite right-hand side"):
+        solver.solve_controls([0.0, 1e308])
+
+
+def test_linear_solver_cannot_report_zero_residual_for_a_nonfinite_lu_state(monkeypatch):
+    solver = BoundedSolver(model(), interior_points=3, time_steps=1)
+    lu = SimpleNamespace(solve=lambda rhs: np.full_like(rhs, np.nan))
+    monkeypatch.setattr(solver, "linear_lu", lu)
+    with pytest.raises(RuntimeError, match="time step 0: non-finite state"):
+        solver.solve_forcing(np.zeros((2, solver.size)))
+
+
+@pytest.mark.parametrize("point_source", [False, True])
+def test_masked_loads_and_load_directions_never_enter_the_state_equation(point_source):
+    solver = BoundedSolver(model(source_position=(0.0, 0.0)), interior_points=3, time_steps=1)
+    shape = (2,) if point_source else (2, solver.size)
+    forcing = np.ma.array(np.zeros(shape), mask=False)
+    forcing.data[1] = 100.0
+    solve = solver.solve_controls if point_source else solver.solve_forcing
+    tangent = solver.tangent_controls if point_source else solver.tangent_forcing
+    forward = solve(forcing)
+    np.testing.assert_array_equal(forward.states, solve(forcing.data).states)
+    forcing.mask[1] = True
+    with pytest.raises(ValueError, match="masked"):
+        solve(forcing)
+    with pytest.raises(ValueError, match="masked"):
+        tangent(forward, forcing)
 
 
 def test_neumann_cosine_mode_matches_discrete_backward_euler():

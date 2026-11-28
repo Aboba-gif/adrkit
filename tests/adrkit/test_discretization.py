@@ -2,7 +2,9 @@
 
 import numpy as np
 import pytest
+from scipy.sparse.linalg import expm_multiply
 
+from adrkit.errors import CapabilityError
 from adrkit.integrators import time_integrator
 from adrkit.spatial import spatial_discretization
 
@@ -62,6 +64,77 @@ def test_backward_euler_converges_at_first_order_for_quadratic_decay():
         errors.append(np.max(np.abs(result.states[-1] - 0.7 / (1 + 0.5 * 0.7))))
     assert np.all((np.asarray(errors[:-1]) / errors[1:]) > 1.85)
     assert np.all((np.asarray(errors[:-1]) / errors[1:]) < 2.1)
+
+
+@pytest.mark.parametrize("velocity", [(0.1, 0.1), (-0.1, 0.1), (0.1, -0.1), (0.0, 0.0)])
+def test_strang_grid_preparation_tracks_the_current_wind(velocity):
+    mesh = spatial_discretization("rectangle-upwind", (-1, 1, -1, 1), 0.5)
+    data = dict(medium(0.0, horizon=0.1), velocity=(0.1, 0.1))
+    space = mesh.assemble(data, time_steps=1)
+    method = time_integrator(
+        {"method": "strang-affine", "operator_tolerance": 1e-13}, device="cpu"
+    )
+    plan = method.plan(space, [(0.1, 0.1), (-0.1, 0.1), (-0.1, 0.1)])
+    theta = (0.1, *velocity, 0.0)
+    x, y = space.xy.T
+    initial = 2 + x**2 + 0.3 * y**2
+
+    # Independently assemble L from the physical model with the new wind.
+    reference = mesh.assemble(dict(data, velocity=velocity), time_steps=1)
+    expected = expm_multiply(-space.dt * reference.operator_at(0), initial)
+    spatial_partials = reference.transport_derivatives(zero_velocity_signs=(1, -1))
+    generator_partials = method.generator_partials(space, theta, zero_velocity_signs=(1, -1))
+    for partials in (None, spatial_partials, generator_partials):
+        action = method.prepare(space, theta, partials, plan=plan)
+        forward = method.solve(action, initial, [0.0], beta=0.0, load=space.load)
+        np.testing.assert_allclose(forward.states[-1], expected, atol=1e-13, rtol=0)
+
+    if min(velocity) < 0:
+        for stale in (
+            space.transport_derivatives(),
+            method.generator_partials(space, (0.1, 0.1, 0.1, 0)),
+        ):
+            with pytest.raises(ValueError, match="velocity sector"):
+                method.prepare(space, theta, stale, plan)
+
+
+def test_strang_zero_velocity_derivatives_use_the_requested_one_sided_stencil():
+    mesh = spatial_discretization("rectangle-upwind", (-1, 1, -1, 1), 0.5)
+    space = mesh.assemble(medium(0.0), time_steps=1)
+    method = time_integrator(
+        {"method": "strang-affine", "operator_tolerance": 1e-13}, device="cpu"
+    )
+    theta = (0.1, 0.0, 0.0, 0.0)
+    with pytest.raises(CapabilityError, match="one-sided"):
+        method.generator_partials(space, theta)
+    signs = (-1, 1)
+    partials = method.generator_partials(space, theta, zero_velocity_signs=signs)
+    for axis, name in enumerate(("v_x", "v_y")):
+        dv = 0.01 * signs[axis]
+        new = mesh.assemble(dict(medium(0.0), velocity=dv * np.eye(2)[axis]), time_steps=1)
+        difference = (space.operator_at(0) - new.operator_at(0)) / dv
+        np.testing.assert_allclose(partials[name].toarray(), difference.toarray(), atol=1e-13)
+
+
+@pytest.mark.parametrize("point_source", [False, True])
+def test_strang_rejects_a_masked_interval_load(point_source):
+    mesh = spatial_discretization("rectangle-upwind", (-1, 1, -1, 1), 0.5)
+    space = mesh.assemble(medium(0.0), time_steps=1)
+    method = time_integrator(
+        {"method": "strang-affine", "operator_tolerance": 1e-13}, device="cpu"
+    )
+    plan = method.plan(space, [(0.1, 0.1), (0.0, 0.0), (0.0, 0.0)])
+    action = method.prepare(space, (0.1, 0.0, 0.0, 0.0), plan=plan)
+    shape = (1,) if point_source else (1, space.size)
+    hidden = np.ma.array(np.full(shape, 100.0), mask=True)
+    with pytest.raises(ValueError, match="forcing contains masked values"):
+        method.solve(
+            action,
+            space.initial_state,
+            hidden,
+            beta=0.0,
+            load=space.load if point_source else None,
+        )
 
 
 def test_discretization_checks_unknown_or_masked_physical_inputs():
