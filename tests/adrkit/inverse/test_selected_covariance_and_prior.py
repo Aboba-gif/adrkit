@@ -1,6 +1,7 @@
 """Тождества ковариации и априорного штрафа линейной обратной задачи с независимым матричным решением."""
 
 import numpy as np
+import pytest
 
 from adrkit.inverse.misfit import QuadraticMisfit, covariance_metric
 from adrkit.inverse.objectives import make_objective
@@ -9,6 +10,24 @@ from adrkit.inverse.regularization import QuadraticPenalty
 from adrkit.selection import Selection
 from adrkit.sources import matrix_source_map
 from adrkit.spaces import ArraySpace
+
+
+@pytest.mark.parametrize("hidden", [0.25, 4.0])
+@pytest.mark.parametrize("as_rows", [False, True])
+def test_covariance_selection_applies_the_mask_only_on_retained_rows(hidden, as_rows):
+    space = ArraySpace((2,), axes=("sensor",), coordinates=(("x", "y"),), units="1")
+    covariance = np.ma.array(np.diag([1.0, hidden]), mask=[[False, False], [False, True]])
+    data = list(covariance) if as_rows else covariance
+    with pytest.raises(ValueError, match="masked"):
+        Selection([1], space).take_covariance(data)
+    actual = Selection([0], space).take_covariance(data)
+    np.testing.assert_array_equal(actual, [[1.0]])
+
+
+def test_covariance_rows_must_form_a_matrix():
+    layout = ArraySpace((2,), axes=("sensor",), coordinates=((0, 1),), units="1")
+    with pytest.raises(ValueError, match="layout"):
+        Selection([1], layout).take_covariance(np.ones((2, 2, 2)).tolist())
 
 
 def test_selection_covariance_before_inverse_and_nonzero_prior_solution():

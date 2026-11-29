@@ -27,6 +27,44 @@ def spaces(basis, count):
     )
 
 
+def test_piecewise_constant_and_linear_bases_agree_for_constant_emission():
+    knots = [-0.2, 0.5, 0.7, 2.0]
+    basis = P1Basis(knots, time_unit="s")
+    times = [0.3, 1.0, 80.0]
+    receivers = [[0.1, -0.1], [0, 0], [-0.1, 0.2]]
+    model = Transport(0.2, (0.3, -0.1), 0.1, 0.7)
+    constant = observation_matrix(times, receivers, [0, 0], knots, model) @ np.ones(3)
+    linear = p1_response(
+        basis,
+        SensorSpec(times, receivers),
+        model,
+        SpatialSource([0, 0]),
+        quadrature=Quadrature(24),
+        coefficient_scale=1,
+        **spaces(basis, 3),
+    )
+    assert_allclose(linear.predict.predict(np.ones(4)), constant, rtol=3e-14, atol=0)
+
+
+@pytest.mark.parametrize("order", [12, 24, 48])
+def test_left_p1_hat_resolves_decay_at_the_far_end_of_a_long_cell(order):
+    duration, rate, amplitude = 1e8, 1e9, 1e27
+    basis = P1Basis([0, duration], time_unit="s")
+    mapping = p1_response(
+        basis,
+        SensorSpec([duration], [[0, 0]]),
+        Transport(0.5, (0, 0), rate, 1.0),
+        SpatialSource([0, 0]),
+        quadrature=Quadrature(order),
+        coefficient_scale=1,
+        **spaces(basis, 1),
+    )
+    # Use s = rate * lag so the decay scale is resolved independently of ADRKit.
+    integral = quad(lambda s: s * np.exp(-s) / (1 + s / rate), 0, np.inf, epsabs=2e-14)[0]
+    expected = amplitude / (2 * np.pi * duration * rate**2) * integral
+    assert_allclose(mapping.predict.predict([amplitude, 0]), [expected], rtol=2e-13)
+
+
 @pytest.mark.parametrize("order", [12, 24, 48])
 @pytest.mark.parametrize(
     ("left", "right", "observed", "diffusion"),

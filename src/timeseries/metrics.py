@@ -4,12 +4,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
+from itertools import chain
 import json
+from math import fsum
 from typing import Callable
 
 import numpy as np
 
-from .contracts import DataContractError, EvaluationTruth, ImputationResult, closed, text
+from .contracts import (
+    DataContractError,
+    EvaluationTruth,
+    ImputationResult,
+    _as_float64,
+    closed,
+    text,
+)
 
 _RESERVED = {
     "requested",
@@ -53,6 +62,9 @@ class Metric:
         if self.name in _RESERVED or not callable(self.calculate):
             raise DataContractError("metric requires an unreserved name and a callable")
 
+    def _input_vector(self, values, name):
+        return _as_float64(values, f"metric {name}")
+
     def score(self, target, prediction):
         """Вычислить метрику по конечным контрольным значениям и прогнозам.
 
@@ -73,7 +85,8 @@ class Metric:
         -----
         Пары, в которых хотя бы одно значение скрыто маской NumPy, исключаются.
         При отсутствии доступных пар возвращается ``None``.
-        Перед вызовом ``calculate`` оба вектора копируются и закрываются для записи.
+        Пользовательская ``calculate`` получает отдельные векторы float64
+        без права записи. Доступные целые должны точно представляться в float64.
         Исходные массивы не передаются пользовательской функции.
         """
         target, prediction = np.ma.asarray(target), np.ma.asarray(prediction)
@@ -87,13 +100,7 @@ class Metric:
             return None
         vectors = []
         for name, raw in (("target", target), ("prediction", prediction)):
-            vector = raw.data[available]
-            # Keep large counters exact until subtraction; ordinary callback
-            # inputs retain their floating-point representation.
-            if vector.dtype.kind not in "iu" or (
-                int(vector.min()) >= -(2**53) and int(vector.max()) <= 2**53
-            ):
-                vector = vector.astype(float, copy=False)
+            vector = self._input_vector(raw.data[available], name)
             if not np.isfinite(vector).all():
                 raise DataContractError(f"metric {name} must be finite")
             vector.setflags(write=False)
@@ -243,12 +250,45 @@ def _no_parameters(parameters):
     return dict(closed(parameters, set(), where="metric.parameters"))
 
 
+class _BuiltinMetric(Metric):
+    def _input_vector(self, values, name):
+        if (
+            values.dtype.kind in "iu"
+            and values.dtype.itemsize >= 8
+            and (int(values.min()) < -(2**53) or int(values.max()) > 2**53)
+        ):
+            return values
+        return values.astype(float, copy=False)
+
+
 def _builtin(name, calculate, unit="channel"):
     """Связать встроенную формулу метрики с проверкой пустых параметров."""
-    return MetricFamily(_no_parameters, lambda parameters: Metric(name, calculate, unit))
+    return MetricFamily(_no_parameters, lambda parameters: _BuiltinMetric(name, calculate, unit))
+
+
+def _mean_bias(target, prediction):
+    if target.dtype.kind == prediction.dtype.kind == "f":
+        try:
+            # Sum the original terms: forming individual residuals can already
+            # discard a small term that survives cancellation between large ones.
+            return fsum(chain(prediction, -target)) / target.size
+        except OverflowError:
+            pass  # The sum can exceed binary64 while the mean is finite.
+
+    def exact_sum(values):
+        items = values.tolist()
+        return sum(items) if values.dtype.kind in "iu" else sum(map(Fraction, items))
+
+    total = exact_sum(prediction) - exact_sum(target)
+    try:
+        return float(total / target.size)
+    except OverflowError as exc:
+        raise DataContractError("metric bias exceeds float64 range") from exc
 
 
 def _mean_error(target, prediction, *, kind):
+    if kind == "bias":
+        return _mean_bias(target, prediction)
     # Halve only if a difference itself overflows. Its contribution to the
     # average may still be representable.
     if target.dtype.kind in "iu" and prediction.dtype.kind in "iu":
@@ -275,7 +315,7 @@ def _mean_error(target, prediction, *, kind):
         if scale == 0:
             return 0.0
         return (np.sqrt(np.mean((error / scale) ** 2)) * scale) * factor
-    values = np.abs(error) if kind == "mae" else error
+    values = np.abs(error)
     mean = np.mean(values)
     if not np.isfinite(mean):
         scale = np.max(np.abs(values))

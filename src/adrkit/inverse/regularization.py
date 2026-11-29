@@ -6,7 +6,14 @@ from scipy.linalg import cho_solve
 from adrkit.contracts import ScalarCapabilities
 from adrkit.sources import P1Basis
 from . import linalg
-from ._numeric import real_array, real_scalar, symmetric_psd_matrix
+from ._numeric import (
+    half_inner,
+    real_array,
+    real_scalar,
+    scaled_product_parts,
+    sum_parts,
+    symmetric_psd_matrix,
+)
 
 
 def p1_matrices(basis):
@@ -81,6 +88,12 @@ class QuadraticPenalty:
             else 0.5 * self._gram + 0.5 * self._gram.T
         )
 
+        magnitudes = np.abs(self._symmetric_gram)
+        self._min_gram_order = np.frexp(np.min(magnitudes, where=magnitudes != 0, initial=np.inf))[
+            1
+        ]
+        self._max_gram_order = np.frexp(np.max(magnitudes))[1]
+
     @property
     def center(self):
         """Независимая копия центра штрафа."""
@@ -102,7 +115,23 @@ class QuadraticPenalty:
         x = real_array(x, name="Penalty input")
         if x.shape != self._center.shape or not np.isfinite(x).all():
             raise ValueError("Penalty input must match center")
-        return x - self._center
+        return x - self._center if self.alpha else np.zeros_like(x)
+
+    def _gram_action(self, d):
+        """Представить Gd с общим порядком на строку при экстремальных масштабах."""
+        magnitudes = np.abs(d)
+        low = np.frexp(np.min(magnitudes, where=magnitudes != 0, initial=np.inf))[1]
+        high = np.frexp(np.max(magnitudes))[1]
+        if (
+            self._min_gram_order + low > -1021
+            and self._max_gram_order + high + d.size.bit_length() < 1024
+        ):
+            return self._symmetric_gram @ d, 0
+        action = np.empty_like(d)
+        orders = np.empty(d.shape, dtype=np.int32)
+        for i, row in enumerate(self._symmetric_gram):
+            action[i], orders[i] = sum_parts(*scaled_product_parts(row, d))
+        return action, orders
 
     def value(self, x):
         """Вычислить квадратичный штраф коэффициентов.
@@ -118,7 +147,10 @@ class QuadraticPenalty:
             Значение с включённым весом alpha.
         """
         d = self._difference(x)
-        return 0.5 * self.alpha * float(d @ self._gram @ d)
+        if self.alpha == 0:
+            return 0.0
+        action, order = self._gram_action(d)
+        return half_inner(d, action, factor=self.alpha, right_exponent=order)
 
     def cotangent(self, x):
         """Вычислить координатный ковектор штрафа.
@@ -134,7 +166,11 @@ class QuadraticPenalty:
             Ковектор той же формы, что center.
         """
         d = self._difference(x)
-        return self.alpha * (self._symmetric_gram @ d)
+        if self.alpha == 0:
+            return d
+        action, order = self._gram_action(d)
+        mantissa, exponent = scaled_product_parts(action, self.alpha)
+        return np.ldexp(mantissa, exponent + order)
 
     def capabilities(self, domain):
         """Объявить штраф на пространстве коэффициентов.

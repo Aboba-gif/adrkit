@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from adrkit._numeric import _contains_masked_values
+from adrkit._numeric import _contains_masked_values, real_array
 from adrkit.spaces import ArraySpace
 
 
@@ -104,7 +104,8 @@ class Selection:
         Parameters
         ----------
         covariance : array_like, shape (full_layout.size, full_layout.size)
-            Вещественная матрица ковариации полного вектора.
+            Вещественная матрица ковариации полного вектора. Выбранная
+            подматрица должна содержать конечные значения без пропусков.
 
         Returns
         -------
@@ -112,9 +113,19 @@ class Selection:
             Независимая копия в порядке indices, где k — число выбранных
             координат.
         """
-        if np.iscomplexobj(covariance):
-            raise ValueError("Covariance must be real")
-        covariance = np.asarray(covariance, dtype=self.full_layout.dtype)
-        if covariance.shape != (self.full_layout.size, self.full_layout.size):
-            raise ValueError("Covariance must match full observation layout")
-        return covariance[np.ix_(self._indices, self._indices)].copy()
+        size = self.full_layout.size
+        # Taking rows before coercion preserves masks on nested array inputs.
+        if isinstance(covariance, (tuple, list)):
+            if len(covariance) != size or any(
+                np.asarray(row, dtype=object).shape != (size,) for row in covariance
+            ):
+                raise ValueError("Covariance must match full observation layout")
+            selected = [[covariance[i][j] for j in self._indices] for i in self._indices]
+        else:
+            covariance = np.asanyarray(covariance)
+            if covariance.shape != (size, size):
+                raise ValueError("Covariance must match full observation layout")
+            selected = covariance[np.ix_(self._indices, self._indices)]
+        return real_array(
+            selected, name="Selected covariance", dtype=self.full_layout.dtype, copy=True
+        )

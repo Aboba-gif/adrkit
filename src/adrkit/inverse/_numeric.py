@@ -5,6 +5,33 @@ import numpy as np
 from .._numeric import real_array, real_scalar
 
 
+def scaled_product_parts(*factors, divisor=1.0):
+    """Представить произведение, делённое на divisor, мантиссой и двоичным порядком."""
+    mantissa, exponent = np.frexp(factors[0])
+    for factor in factors[1:]:
+        m, e = np.frexp(factor)
+        mantissa = mantissa * m
+        exponent = exponent + e
+    m, e = np.frexp(divisor)
+    return mantissa / m, exponent - e
+
+
+def sum_parts(mantissa, exponent):
+    """Сложить компоненты с двоичными порядками, сохраняя порядок результата отдельно."""
+    present = mantissa != 0
+    if not np.any(present):
+        return 0.0, 0
+    common = np.max(exponent, where=present, initial=np.iinfo(np.int32).min)
+    return np.sum(np.ldexp(mantissa, exponent - common)), common
+
+
+def half_inner(left, right, *, factor=1.0, divisor=1.0, right_exponent=0):
+    """Вычислить масштабированную полуформу без переполнения отдельных произведений."""
+    mantissa, exponent = scaled_product_parts(left, right, factor, divisor=divisor)
+    total, order = sum_parts(mantissa, exponent + right_exponent)
+    return float(np.ldexp(total, order - 1))
+
+
 def symmetric_psd_matrix(value, size, *, name, copy=False):
     """Проверить конечную симметричную положительно полуопределённую матрицу.
 
@@ -37,6 +64,8 @@ def symmetric_psd_matrix(value, size, *, name, copy=False):
     matrix = real_array(value, name=name, copy=copy)
     if matrix.shape != (size, size) or size == 0:
         raise ValueError(f"{name} must have nonempty shape ({size}, {size})")
+    if np.any(matrix.diagonal() < 0):
+        raise ValueError(f"{name} must be positive semidefinite (negative diagonal)")
     scale = np.abs(matrix).max()
     if scale == 0:
         return matrix, 0.0

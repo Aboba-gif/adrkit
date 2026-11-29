@@ -263,12 +263,26 @@ def hat_matrix(times, knots):
 
 
 def _hat_values(times, knots, indices):
-    lengths = knots[indices + 1] - knots[indices]
+    left, right = knots[indices], knots[indices + 1]
     values = np.zeros((len(times), len(knots)))
     rows = np.arange(len(times))
-    values[rows, indices] = (knots[indices + 1] - times) / lengths
-    values[rows, indices + 1] = (times - knots[indices]) / lengths
+    values[rows, indices], values[rows, indices + 1] = _cell_weights(times, left, right)
     return values
+
+
+def _scaled_span(left, right):
+    """Represent a finite-coordinate span as width / scale, even for opposite FP64 extremes."""
+    with np.errstate(over="ignore"):
+        width = np.subtract(right, left)
+    if np.isfinite(width).all():
+        return width, 1.0
+    scale = np.where(np.isinf(width), 0.5, 1.0)
+    return right * scale - left * scale, scale
+
+
+def _cell_weights(t, left, right):
+    width, scale = _scaled_span(left, right)
+    return (right * scale - t * scale) / width, (t * scale - left * scale) / width
 
 
 def _p1_knots(knots):
@@ -278,7 +292,7 @@ def _p1_knots(knots):
         knots.ndim != 1
         or len(knots) < 2
         or not np.isfinite(knots).all()
-        or np.any(np.diff(knots) <= 0)
+        or np.any(knots[1:] <= knots[:-1])
     ):
         raise ValueError("P1 requires at least two finite increasing knots")
     return knots
@@ -323,9 +337,12 @@ def h1_gram(knots, time_scale):
         raise ValueError("time_scale must be a finite real scalar")
     time_scale = float(time_scale)
     result = np.zeros((len(knots), len(knots)))
-    for j, length in enumerate(np.diff(knots)):
-        local = length / 6 * np.array([[2.0, 1.0], [1.0, 2.0]])
-        local += (time_scale / np.sqrt(length)) ** 2 * np.array([[1.0, -1.0], [-1.0, 1.0]])
+    for j, (left, right) in enumerate(zip(knots[:-1], knots[1:])):
+        length, scale = _scaled_span(left, right)
+        diagonal, off_diagonal = length / (3 * scale), length / (6 * scale)
+        local = np.array([[diagonal, off_diagonal], [off_diagonal, diagonal]])
+        stiffness = (time_scale * np.sqrt(scale) / np.sqrt(length)) ** 2
+        local += stiffness * np.array([[1.0, -1.0], [-1.0, 1.0]])
         result[j : j + 2, j : j + 2] += local
     if not np.isfinite(result).all():
         raise ValueError("H1 Gram matrix exceeds the floating-point range")
@@ -425,7 +442,8 @@ class P1Basis:
         в последнем узле — левая.
         """
         times, knots, indices = self._intervals(times)
-        slope = 1 / (knots[indices + 1] - knots[indices])
+        width, scale = _scaled_span(knots[indices], knots[indices + 1])
+        slope = scale / width
         values = np.zeros((len(times), self.size))
         rows = np.arange(len(times))
         values[rows, indices] = -slope
@@ -446,14 +464,33 @@ class P1Basis:
             Интегралы в time_unit; последняя ось следует узлам.
         """
         left, right = _integration_endpoints(left, right)
+        return self._integrated_weights(left, right, average=False)
+
+    def averages(self, left, right):
+        """Средние значения узловых функций на интервалах положительной длины.
+
+        Концы и нулевое продолжение задаются так же, как для integrals.
+        Результат безразмерен, последняя ось соответствует узлам.
+        """
+        left, right = _integration_endpoints(left, right)
+        if np.any(right == left):
+            raise ValueError("P1 averages require positive interval lengths")
+        return self._integrated_weights(left, right, average=True)
+
+    def _integrated_weights(self, left, right, *, average):
         result = np.zeros((*left.shape, self.size))
         knots = self.knots
+        if average:
+            total, total_scale = _scaled_span(left, right)
         for j, (start, end) in enumerate(zip(knots[:-1], knots[1:])):
             a, b = np.clip(left, start, end), np.clip(right, start, end)
-            width = b - a
-            length = end - start
-            result[..., j] += width * (0.5 * ((end - a) / length + (end - b) / length))
-            result[..., j + 1] += width * (0.5 * ((a - start) / length + (b - start) / length))
+            width, scale = _scaled_span(a, b)
+            la, ra = _cell_weights(a, start, end)
+            lb, rb = _cell_weights(b, start, end)
+            if average:
+                width = (width / total) * total_scale
+            result[..., j] += width * (0.5 * (la + lb)) / scale
+            result[..., j + 1] += width * (0.5 * (ra + rb)) / scale
         return result
 
     def gram(self, left, right):
@@ -476,8 +513,13 @@ class P1Basis:
         for j, (start, end) in enumerate(zip(self._knots[:-1], self._knots[1:])):
             a, b = max(float(left), start), min(float(right), end)
             if a < b:
-                values_a = np.array([end - a, a - start]) / (end - start)
-                values_b = np.array([end - b, b - start]) / (end - start)
+                values_a = np.array(_cell_weights(a, start, end))
+                values_b = np.array(_cell_weights(b, start, end))
+                # Keep small weights linear until after multiplication by the width.
+                magnitude = np.maximum(values_a, values_b)
+                divisor = np.where(magnitude == 0, 1.0, magnitude)
+                values_a /= divisor
+                values_b /= divisor
                 pair_sum = values_a + values_b
                 # Точный интеграл произведений линейных функций через значения на концах.
                 local = (
@@ -485,7 +527,10 @@ class P1Basis:
                     + np.outer(values_b, values_b)
                     + np.outer(pair_sum, pair_sum)
                 ) / 6
-                result[j : j + 2, j : j + 2] += (b - a) * local
+                width, scale = _scaled_span(a, b)
+                result[j : j + 2, j : j + 2] += (
+                    (width * local) * magnitude[:, None] * magnitude
+                ) / scale
         return result
 
     def to_record(self):

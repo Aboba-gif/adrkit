@@ -11,6 +11,48 @@ import pytest
 from timeseries.contracts import DataContractError, DuplicateObservationError, conceal
 from timeseries.data import build_data
 from timeseries.features import calendar_features
+from timeseries.imputation import build_imputer
+from timeseries.metrics import evaluate_metrics
+
+
+def counter_csv(csv_case, baseline, middle):
+    specs, layout = csv_case()
+    layout.update(sites=["Z"], stop="2020-01-01 03:00:00")
+    path = Path(specs[0]["path"])
+    with path.open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["time", "site", "value"])
+        for hour, value in enumerate([baseline, middle, baseline]):
+            writer.writerow([f"2020-01-01 {hour:02d}:00:00", "Z", value])
+    return build_data(specs, panel_spec=layout)
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["9007199254740993", "-9007199254740993", "9007199254740993.0", "9.007199254740993E15"],
+)
+def test_csv_rejects_unrepresentable_integral_value_with_row_and_channel(csv_case, token):
+    source = counter_csv(csv_case, 2**53, token)
+    with pytest.raises(DataContractError, match="row_number=3.*channel='x'.*exactly in float64"):
+        source.load()
+
+
+@pytest.mark.parametrize("baseline,step", [(2**53 - 1, 1), (2**53, 2), (-(2**53), -2)])
+def test_csv_counter_holdout_keeps_the_true_nonzero_error(csv_case, baseline, step):
+    panel = counter_csv(csv_case, baseline, baseline + step).load().panel
+    hidden = np.zeros(panel.values.shape, dtype=bool)
+    hidden[1] = True
+    inputs, truth = conceal(
+        panel,
+        artificial_mask=hidden,
+        mit_mask=np.zeros_like(hidden),
+        protocol_id="counter",
+        population_id="hourly",
+        population_kind="test",
+    )
+    method = build_imputer({"kind": "linear", "parameters": {"edge_policy": "nearest"}})
+    score = evaluate_metrics(truth, method.predict(inputs, fitted=method.no_fit_state))
+    assert score["scored"] == 1 and score["rmse"] == abs(step) and score["bias"] == -step
 
 
 @pytest.mark.parametrize("delimiter", ["\t", " "])

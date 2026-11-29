@@ -2,6 +2,8 @@
 
 import numpy as np
 import pytest
+from scipy import sparse
+from scipy.sparse.linalg import spsolve
 from scipy.sparse.linalg import expm_multiply
 
 from adrkit.errors import CapabilityError
@@ -25,6 +27,46 @@ def test_translated_four_interval_rectangle_keeps_its_node_count():
     for left, right in ((0, 0.4), (0.8, 1.2)):
         grid = spatial_discretization("rectangle-upwind", (left, right, left, right), 0.1)
         assert grid.interior_points == (3, 3)
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("alpha,beta", [(0, 0), (0.15, 0.3)])
+def test_backward_euler_residual_uses_the_assembled_spatial_load(weighted, alpha, beta):
+    class WeightedSource:
+        def __init__(self, bounds, spacing):
+            self.mesh = spatial_discretization("rectangle-upwind", bounds, spacing)
+
+        def assemble(self, model, *, time_steps):
+            grid = self.mesh.assemble(model, time_steps=time_steps)
+            center = grid.source_index
+            grid.load[center - 1 : center + 2] = [0.25, 0.5, 0.25]
+            return grid
+
+    mesh = spatial_discretization(
+        WeightedSource if weighted else "rectangle-upwind", (-2, 2, -2, 2), 1
+    )
+    grid = mesh.assemble(medium(0.0, horizon=2), time_steps=2)
+    method = time_integrator(
+        {"method": "backward-euler", "residual_tolerance": 1e-12}, device="cpu"
+    )
+    theta = (0.1, 0, 0, alpha)
+    rates = np.array([1.0, 0.2])
+    path = method.solve(
+        method.prepare(grid, theta), grid.initial_state, rates, beta=beta, load=grid.load
+    )
+    matrix = sparse.eye(grid.size, format="csc") - grid.dt * (
+        grid.transport_generator(theta) + alpha * sparse.eye(grid.size, format="csc")
+    )
+    assert grid.spatial_quadrature_weights @ grid.load == pytest.approx(1)
+    residuals = []
+    for previous, state, rate in zip(path.states[:-1], path.states[1:], rates):
+        rhs = previous + grid.dt * rate * grid.load
+        residual = matrix @ state + grid.dt * beta * state**2 - rhs
+        residuals.append(np.linalg.norm(residual, np.inf) / (1 + np.linalg.norm(rhs, np.inf)))
+        if beta == 0:
+            np.testing.assert_allclose(state, spsolve(matrix, rhs), atol=1e-13, rtol=0)
+    np.testing.assert_allclose(path.max_scaled_residual, max(residuals), atol=1e-15, rtol=0)
+    assert max(residuals) <= method.tolerance
 
 
 @pytest.mark.parametrize("hook", ["operator_at", "transport_generator"])
@@ -69,6 +111,21 @@ def test_cached_matrices_from_different_geometry_with_same_shape_are_rejected():
             else:
                 with pytest.raises(ValueError, match="spatial grid"):
                     method.prepare(grids[0], theta, dict(cached), plan=plan)
+
+
+@pytest.mark.parametrize("fmt", ["csr", "coo", "dia"])
+@pytest.mark.parametrize("velocity", [(0.2, -0.1), (0.0, 0.0)])
+def test_cached_stencil_uses_the_same_diagonals_in_all_sparse_formats(fmt, velocity):
+    mesh = spatial_discretization("rectangle-upwind", (-2, 2, -2, 2), 1)
+    grid = mesh.assemble(medium(0), time_steps=1)
+    native = mesh.assemble(dict(medium(0), velocity=velocity), time_steps=1)
+    theta = (0.1, *velocity, 0)
+    for cache in (
+        grid.generator_partials(theta, zero_velocity_signs=(1, -1)),
+        grid.transport_derivatives(velocity=velocity, zero_velocity_signs=(1, -1)),
+    ):
+        result = grid.transport_generator(theta, {k: v.asformat(fmt) for k, v in cache.items()})
+        np.testing.assert_allclose(result.toarray(), -native.operator_at(0).toarray(), atol=1e-15)
 
 
 def test_dual_cell_transfer_preserves_substance_positivity_constants_and_covectors():

@@ -60,6 +60,12 @@ jobs:
           "$python" -I "$GITHUB_WORKSPACE/examples/custom_time_method.py" --config "$GITHUB_WORKSPACE/examples/cn-diffusion.json"
           "$python" -I -m pytest -q "$GITHUB_WORKSPACE/tests"
 
+      - name: Verify sdist membership after the example plugin build
+        if: matrix.dependencies == 'current'
+        run: |
+          python -m build --sdist --outdir "$RUNNER_TEMP/rebuilt"
+          diff <(tar -tzf dist/*.tar.gz | sort) <(tar -tzf "$RUNNER_TEMP"/rebuilt/*.tar.gz | sort)
+
   test:
     needs: wheel
     if: always()

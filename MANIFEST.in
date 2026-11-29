@@ -4,8 +4,7 @@ include LICENSE
 include pyproject.toml
 include constraints-tested.txt
 recursive-include docs *.md
-recursive-include examples *.py *.json
-include examples/pyproject.toml
+include examples/*.py examples/*.json examples/pyproject.toml
 recursive-include tests *.py *.json
 prune .venv
 prune .pytest_cache

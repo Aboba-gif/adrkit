@@ -201,7 +201,13 @@ class BackwardEuler:
         space = action.space
         self._check_space(space)
         diffusion, vx, vy, alpha = action.coefficients
-        if space.load is None or not np.array_equal(real_array(load, name="load"), space.load):
+        load = real_array(load, name="load")
+        if (
+            space.load is None
+            or load.shape != (space.size,)
+            or np.any(load < 0)
+            or not np.array_equal(load, space.load)
+        ):
             raise ValueError(
                 "Backward Euler requires the point load assembled on its spatial grid"
             )
@@ -227,7 +233,7 @@ class BackwardEuler:
                 "horizon": len(forcing) * space.dt,
                 "initial_state": initial,
                 "boundary_condition": space.boundary_condition,
-                "source_position": space.xy[space.source_index],
+                "source_position": None,
                 "background": 0.0,
                 "reaction": reaction,
             },
@@ -236,7 +242,8 @@ class BackwardEuler:
             time_steps=len(forcing),
             residual_tolerance=self.tolerance,
         )
-        return solver.solve_controls(np.r_[0.0, forcing])
+        # Backward Euler takes the same deposited load as the spatial scheme.
+        return solver._solve_steps(lambda k: solver.dt * load * forcing[k - 1])
 
     def diagnostics(self, trajectory):
         """Return the largest scaled step residual and the total number of nonlinear updates."""

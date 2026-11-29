@@ -81,9 +81,18 @@ def _matrix(value, name, size=None, *, xp=np):
     return matrix
 
 
+def _transition_partial(value, name, size, rate, xp):
+    """Form dP = dQ / rate without forming a possibly overflowing reciprocal."""
+    matrix = _matrix(value, name, size, xp=xp)
+    matrix.data /= rate
+    return matrix
+
+
 def _operator_directions(partials, directions, count, size, rate, *, xp=np):
     partials = tuple((partials or {}).values())
-    matrices = tuple(_matrix(value, "operator partial", size, xp=xp) / rate for value in partials)
+    matrices = tuple(
+        _transition_partial(value, "operator partial", size, rate, xp) for value in partials
+    )
     if directions is None:
         if matrices:
             raise ValueError("Operator partials require explicit operator_directions")
@@ -812,7 +821,7 @@ class PositiveAffineAction:
             self._powers(u, f),
             du,
             df,
-            None if dQ is None else _matrix(dQ, "dQ", self.size, xp=xp) / self.rate,
+            None if dQ is None else _transition_partial(dQ, "dQ", self.size, self.rate, xp),
             _scalar(dalpha, "dalpha"),
         )
         if not xp.isfinite(result).all():
@@ -843,7 +852,7 @@ class PositiveAffineAction:
             _owned(f, "f", shape=(self.size,), nonnegative=True, xp=xp),
         )
         partials = {
-            name: _matrix(value, name, self.size, xp=xp) / self.rate
+            name: _transition_partial(value, name, self.size, self.rate, xp)
             for name, value in (operator_partials or {}).items()
         }
         pulled = self._pullback(
@@ -1195,7 +1204,7 @@ class StrangTrajectory:
         xp = affine.array_module
         cotangent = _owned(cotangent, "cotangent", shape=self._states.shape, xp=xp)
         partials = {
-            name: _matrix(value, name, affine.size, xp=xp) / affine.rate
+            name: _transition_partial(value, name, affine.size, affine.rate, xp)
             for name, value in (operator_partials or {}).items()
         }
         operator_bar = {name: 0.0 for name in partials}
@@ -1487,12 +1496,11 @@ class StrangTrajectory:
         xp = affine.array_module
         cotangent = _owned(cotangent, "cotangent", shape=self._states.shape, xp=xp)
         dalpha, dbeta = _scalar(dalpha, "dalpha"), _scalar(dbeta, "dbeta")
-        generator_direction = None if dQ is None else _matrix(dQ, "dQ", affine.size, xp=xp)
         transition_direction = (
-            None if generator_direction is None else generator_direction / affine.rate
+            None if dQ is None else _transition_partial(dQ, "dQ", affine.size, affine.rate, xp)
         )
         partials = {
-            name: _matrix(value, name, affine.size, xp=xp) / affine.rate
+            name: _transition_partial(value, name, affine.size, affine.rate, xp)
             for name, value in operator_partials.items()
         }
         initial_direction = (
@@ -1514,7 +1522,7 @@ class StrangTrajectory:
             or (
                 not bool(xp.any(initial_direction))
                 and (forcing_direction is None or not bool(xp.any(forcing_direction)))
-                and (generator_direction is None or not bool(xp.any(generator_direction.data)))
+                and (transition_direction is None or not bool(xp.any(transition_direction.data)))
                 and dalpha == 0.0
                 and dbeta == 0.0
             )
@@ -1528,7 +1536,7 @@ class StrangTrajectory:
         tangents = self.jvp(
             d_initial=initial_direction,
             d_forcing=forcing_direction,
-            dQ=generator_direction,
+            dQ=dQ,
             dalpha=dalpha,
             dbeta=dbeta,
         )

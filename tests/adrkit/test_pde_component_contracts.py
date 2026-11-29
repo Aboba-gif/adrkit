@@ -424,9 +424,9 @@ def test_disclosed_history_exact_interval_precedes_close_neighbors(reverse):
 
 
 def test_disclosed_history_rejects_ambiguous_approximate_interval():
-    history = DisclosedHistory([(-2e-13, -1e-13), (-4e-13, -3e-13)], [2.0, 3.0], 0.0)
+    history = DisclosedHistory([(-0.5, -2e-13), (-0.5, 0.0)], [2.0, 3.0], 0.0)
     with pytest.raises(ValueError, match="Ambiguous"):
-        history.integral(-3e-13, -2e-13)
+        history.integral(-0.5, -1e-13)
 
 
 def test_disclosed_history_preserves_unique_approximate_interval():
