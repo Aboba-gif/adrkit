@@ -6,6 +6,7 @@ from operator import index
 import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import splu
+from adrkit._discretization import declares_for, transport_bounds, transport_coefficients
 from adrkit._numeric import real_array
 from adrkit.coefficients import (
     ADRUnits,
@@ -42,6 +43,24 @@ def _axis_operator(diffusion, velocity, count, spacing, *, neumann=False):
         diagonal[[0, -1]] = 2 * d
         upper[0] = lower[-1] = -2 * d
     return sparse.diags([lower, diagonal, upper], [-1, 0, 1], format="csc")
+
+
+def _generator_partials(derivatives):
+    """Convert derivatives of L to derivatives of the upwind generator Q = -L."""
+    return {
+        "diffusion": -derivatives["diffusion"],
+        "v_x": -derivatives["velocity_x"],
+        "v_y": -derivatives["velocity_y"],
+    }
+
+
+def _uses_upwind_transport(space):
+    """The cache and the native derivative matrices belong to this exact stencil."""
+    hooks = ("transport_generator", "generator_partials", "transport_derivatives")
+    return all(
+        getattr(getattr(space, name, None), "__func__", None) is getattr(BoundedResidual, name)
+        for name in hooks
+    )
 
 
 @dataclass
@@ -598,39 +617,36 @@ class BoundedResidual:
 
     def uniformization_rate(self, bounds):
         """Bound max(-diag(Q)) over a box of constant (D, vx, vy)."""
-        box = real_array(bounds, name="transport bounds")
-        if box.shape != (3, 2) or np.any(box[:, 0] > box[:, 1]) or box[0, 0] <= 0:
-            raise ValueError("Expected finite ordered bounds for diffusion and the two velocities")
+        box = transport_bounds(bounds)
         vx, vy = np.max(np.abs(box[1:]), axis=1)
         rate = 2 * box[0, 1] * (self.hx**-2 + self.hy**-2) + vx / self.hx + vy / self.hy
         return float(np.nextafter(rate, np.inf))
 
     def generator_partials(self, theta, *, zero_velocity_signs=None):
         """Derivatives of the transport generator Q = -L on the chosen velocity branch."""
-        theta = real_array(theta, name="diffusion, velocity and growth")
-        if theta.shape != (4,) or theta[0] <= 0:
-            raise ValueError("Expected (D, vx, vy, alpha) with positive diffusion")
-        partials = self.transport_derivatives(
-            velocity=theta[1:3], zero_velocity_signs=zero_velocity_signs
-        )
-        return {
-            "diffusion": -partials["diffusion"],
-            "v_x": -partials["velocity_x"],
-            "v_y": -partials["velocity_y"],
-        }
+        if not declares_for(self, "generator_partials", "transport_generator"):
+            raise CapabilityError(
+                "A changed transport generator requires its own generator_partials"
+            )
+        theta = transport_coefficients(theta)
+        return self._upwind_partials(theta, zero_velocity_signs)
+
+    def _upwind_partials(self, theta, signs):
+        derivatives = self.transport_derivatives(velocity=theta[1:3], zero_velocity_signs=signs)
+        return _generator_partials(derivatives)
 
     def transport_generator(self, theta, partials=None):
         """Assemble Q = -L for constant (D, vx, vy); growth is handled by the time method.
 
-        Optional cached derivatives of Q must belong to the current velocity sector.
+        Cached derivatives of Q or L must belong to the current velocity sector.
         """
-        theta = real_array(theta, name="diffusion, velocity and growth")
-        if theta.shape != (4,) or theta[0] <= 0:
-            raise ValueError("Expected (D, vx, vy, alpha) with positive diffusion")
+        theta = transport_coefficients(theta)
         if partials is None:
             # Either branch contributes zero on a zero-velocity axis.
-            partials = self.generator_partials(theta, zero_velocity_signs=(1, 1))
+            partials = self._upwind_partials(theta, (1, 1))
         else:
+            if "velocity_x" in partials:
+                partials = _generator_partials(partials)
             for speed, name in zip(theta[1:3], ("v_x", "v_y")):
                 if np.any(np.sign(speed) * partials[name].diagonal() > 0):
                     raise ValueError(

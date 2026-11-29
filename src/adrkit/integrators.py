@@ -1,33 +1,34 @@
 """Trajectory factories for a rectangular ADR discretization and interval-mean point loads."""
 
-from dataclasses import dataclass, replace
+from copy import copy
+from dataclasses import dataclass
 from collections.abc import Mapping
 
 import numpy as np
 
-from .backends.bounded import BoundedResidual, BoundedSolver
+from .backends.bounded import BoundedResidual, BoundedSolver, _uses_upwind_transport
 from .backends.cached import CachedSolver
-from ._discretization import external_factory
-from ._numeric import real_array, real_scalar
+from ._discretization import (
+    declares_for,
+    external_factory,
+    transport_bounds,
+    transport_coefficients,
+)
+from ._numeric import _contains_masked_values, real_array, real_scalar
 from .coefficients import ReactionLaw
 from .errors import CapabilityError
 from .time_integration import PositiveAffineAction, _matrix, poisson_degree, solve_strang
 
 
-def _transport_coefficients(theta):
-    values = real_array(theta, name="diffusion, velocity and growth")
-    if values.shape != (4,) or values[0] <= 0:
-        raise ValueError("Expected (D, vx, vy, alpha) with positive diffusion")
-    return values
-
-
-def _as_generator_partials(operator_partials):
-    """Convert spatial derivatives of L to derivatives of Q = -L."""
-    return {
-        "diffusion": -operator_partials["diffusion"],
-        "v_x": -operator_partials["velocity_x"],
-        "v_y": -operator_partials["velocity_y"],
-    }
+def _spatial_partials(space):
+    derivative = getattr(space, "generator_partials", None)
+    if not callable(derivative) or not declares_for(
+        space, "generator_partials", "transport_generator"
+    ):
+        raise CapabilityError(
+            "Joint transport derivatives require generator_partials for this generator"
+        )
+    return derivative
 
 
 @dataclass(frozen=True)
@@ -45,11 +46,18 @@ class StrangAffine:
     def _check_space(self, space):
         if not callable(getattr(space, "transport_generator", None)):
             raise CapabilityError("strang-affine requires a spatial transport_generator(theta)")
-        if self.required & {"joint_jvp", "joint_vjp", "joint_hvp"} and not callable(
-            getattr(space, "generator_partials", None)
+        if self.required & {"joint_jvp", "joint_vjp", "joint_hvp"}:
+            _spatial_partials(space)
+        if "joint_hvp" in self.required and not (
+            getattr(space, "affine_transport", False) is True
+            and declares_for(
+                space,
+                "affine_transport",
+                "transport_generator",
+                "generator_partials",
+                "transport_derivatives",
+            )
         ):
-            raise CapabilityError("Joint transport derivatives require spatial generator_partials")
-        if "joint_hvp" in self.required and getattr(space, "affine_transport", False) is not True:
             raise CapabilityError(
                 "Joint HVP requires a generator affine in transport on this branch"
             )
@@ -57,9 +65,7 @@ class StrangAffine:
     def plan(self, space, bounds):
         """Fix the polynomial degree independently of the active coefficients."""
         self._check_space(space)
-        bounds = real_array(bounds, name="transport bounds")
-        if bounds.shape != (3, 2) or np.any(bounds[:, 0] > bounds[:, 1]) or bounds[0, 0] <= 0:
-            raise ValueError("Expected finite ordered bounds for diffusion and the two velocities")
+        bounds = transport_bounds(bounds)
         bound = getattr(space, "uniformization_rate", None)
         if not callable(bound):
             raise CapabilityError("strang-affine requires a spatial uniformization_rate(bounds)")
@@ -86,14 +92,12 @@ class StrangAffine:
             Sparse derivatives of the transport generator keyed by
             ``diffusion``, ``v_x`` and ``v_y``.
         """
-        theta = _transport_coefficients(theta)
-        derivative = getattr(space, "generator_partials", None)
-        if not callable(derivative):
-            raise CapabilityError("Joint transport derivatives require spatial generator_partials")
+        theta = transport_coefficients(theta)
+        derivative = _spatial_partials(space)
         partials = derivative(theta, zero_velocity_signs=zero_velocity_signs)
         if not isinstance(partials, Mapping) or set(partials) != {"diffusion", "v_x", "v_y"}:
             raise ValueError("Expected spatial generator partials for diffusion, v_x and v_y")
-        if getattr(type(space), "generator_partials", None) is BoundedResidual.generator_partials:
+        if _uses_upwind_transport(space):
             return partials
         return {name: _matrix(value, name, size=space.size) for name, value in partials.items()}
 
@@ -105,7 +109,7 @@ class StrangAffine:
         generator_partials (derivatives of Q) or space.transport_derivatives
         (derivatives of L). Other schemes supply their operator at the active theta.
         """
-        theta = _transport_coefficients(theta)
+        theta = transport_coefficients(theta)
         self._check_space(space)
         if plan is None:
             raise ValueError("Pass the uniformization plan from plan(space, bounds)")
@@ -113,15 +117,10 @@ class StrangAffine:
         if partials is None:
             operator = space.transport_generator(theta)
         else:
-            if (
-                getattr(type(space), "transport_generator", None)
-                is not BoundedResidual.transport_generator
-            ):
+            if not _uses_upwind_transport(space):
                 raise CapabilityError(
                     "Cached upwind partials require rectangle-upwind; omit partials to assemble the spatial generator"
                 )
-            if "velocity_x" in partials:
-                partials = _as_generator_partials(partials)
             operator = space.transport_generator(theta, partials)
         if np.shape(operator) != (space.size, space.size):
             raise ValueError("The spatial generator must have shape (size, size)")
@@ -189,7 +188,7 @@ class BackwardEuler:
     def prepare(self, space, theta, partials=None, plan=None):
         """Bind the grid and the transport and growth coefficients."""
         self._check_space(space)
-        return _ImplicitOperators(space, tuple(_transport_coefficients(theta)))
+        return _ImplicitOperators(space, tuple(transport_coefficients(theta)))
 
     def solve(self, action, initial, forcing, *, beta, load):
         """Advance with nonnegative interval-mean intensities at the assembled point source."""
@@ -243,6 +242,27 @@ class BackwardEuler:
         return 0 <= summary["max_scaled_residual"] <= self.tolerance
 
 
+class _ExternalTimeMethod:
+    """Check masks on the standard solve inputs before the provider sees their buffers."""
+
+    def __init__(self, implementation):
+        self._implementation = implementation
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_implementation"), name)
+
+    def solve(self, action, initial, forcing, **kwargs):
+        for name, value in (
+            ("initial", initial),
+            ("forcing", forcing),
+            ("beta", kwargs.get("beta")),
+            ("load", kwargs.get("load")),
+        ):
+            if _contains_masked_values(value):
+                raise ValueError(f"{name} contains masked values")
+        return self._implementation.solve(action, initial, forcing, **kwargs)
+
+
 def time_integrator(settings, *, device, required=()):
     """Select a method for the assembled spatial grid.
 
@@ -253,6 +273,8 @@ def time_integrator(settings, *, device, required=()):
     ``device=device, **parameters``. A configured method instance may also be
     passed directly. Its plan, prepare and solve operations advance a trajectory.
     The method declares its devices and capabilities, including 'forward'.
+    In ``solve(action, initial, forcing, *, beta, load)`` the factory adapter
+    rejects masked initial, forcing, beta and load values before calling the provider.
     """
     methods = {
         StrangAffine.method: (StrangAffine, "operator_tolerance"),
@@ -296,6 +318,8 @@ def time_integrator(settings, *, device, required=()):
                 raise ValueError("Requested time method version differs from the implementation")
     else:
         instance = settings
+    if isinstance(instance, _ExternalTimeMethod):
+        instance = instance._implementation
     if not all(callable(getattr(instance, name, None)) for name in ("plan", "prepare", "solve")):
         raise TypeError("A time integrator must provide plan, prepare and solve")
     if (
@@ -304,6 +328,15 @@ def time_integrator(settings, *, device, required=()):
         or not required.issubset(getattr(instance, "capabilities", ()))
     ):
         raise ValueError(f"Time integrator does not support {sorted(required)} on {device}")
-    if isinstance(instance, StrangAffine):
-        return replace(instance, required=instance.required | required)
-    return instance
+    if isinstance(instance, StrangAffine) and not required.issubset(instance.required):
+        configured = copy(instance)
+        if configured is instance:
+            raise TypeError(
+                "A StrangAffine extension must support copying to bind new requirements"
+            )
+        object.__setattr__(configured, "required", instance.required | required)
+        instance = configured
+    solve = instance.solve
+    if solve is solve_strang or getattr(solve, "__func__", None) is BackwardEuler.solve:
+        return instance
+    return _ExternalTimeMethod(instance)

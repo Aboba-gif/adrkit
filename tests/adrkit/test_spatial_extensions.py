@@ -1,12 +1,13 @@
 """A cell-centred flux discretization used through the public spatial factory."""
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import numpy as np
 import pytest
 from scipy import sparse
 
 from adrkit import ADRProblem, ADRUnits, CapabilityError
+from adrkit.backends.bounded import BoundedResidual
 from adrkit.integrators import time_integrator
 from adrkit.spatial import spatial_discretization
 
@@ -162,6 +163,103 @@ def test_builtin_implicit_euler_refuses_to_replace_an_external_mesh():
         method.plan(space, [(0.5, 0.5), (0, 0), (0, 0)])
     with pytest.raises(CapabilityError, match="rectangle-upwind"):
         method.prepare(space, (0.5, 0, 0, 0))
+
+
+class QuadraticDiffusion(BoundedResidual):
+    """Q(D) = D² L uses the grid Laplacian with a different parameterization."""
+
+    def laplacian(self):
+        return -self.transport_derivatives(zero_velocity_signs=(1, 1))["diffusion"]
+
+    def transport_generator(self, theta):
+        return super().transport_generator((theta[0] ** 2, 0, 0, theta[3]))
+
+
+class DifferentiatedDiffusion(QuadraticDiffusion):
+    def generator_partials(self, theta, *, zero_velocity_signs=None):
+        laplacian = self.laplacian()
+        return {"diffusion": 2 * theta[0] * laplacian, "v_x": 0 * laplacian, "v_y": 0 * laplacian}
+
+
+def test_replacing_upwind_generator_requires_new_derivatives_and_curvature_contract():
+    model = medium(initial_state=0.0, source_position=None)
+    forward_only = QuadraticDiffusion(model, interior_points=3, time_steps=2)
+    differentiated = DifferentiatedDiffusion(model, interior_points=3, time_steps=2)
+    theta = (0.25, 0, 0, 0)
+    bounds = [(0.25, 0.25), (0, 0), (0, 0)]
+    settings = {"method": "strang-affine", "operator_tolerance": 1e-12}
+    forward = time_integrator(settings, device="cpu")
+    first = time_integrator(settings, device="cpu", required=("joint_jvp", "joint_vjp"))
+    second = time_integrator(settings, device="cpu", required=("joint_hvp",))
+    plan = forward.plan(forward_only, bounds)
+    forward.prepare(forward_only, theta, plan=plan)
+    with pytest.raises(CapabilityError, match="generator_partials"):
+        forward_only.generator_partials(theta, zero_velocity_signs=(1, 1))
+    with pytest.raises(CapabilityError, match="generator_partials"):
+        forward.generator_partials(forward_only, theta, zero_velocity_signs=(1, 1))
+    with pytest.raises(CapabilityError, match="generator_partials"):
+        first.plan(forward_only, bounds)
+    with pytest.raises(CapabilityError, match="generator_partials"):
+        first.prepare(forward_only, theta, plan=plan)
+    first.prepare(differentiated, theta, plan=first.plan(differentiated, bounds))
+    dQ = first.generator_partials(differentiated, theta)["diffusion"]
+    np.testing.assert_allclose(dQ.toarray(), 2 * theta[0] * differentiated.laplacian().toarray())
+    with pytest.raises(CapabilityError, match="affine"):
+        second.plan(differentiated, bounds)
+    with pytest.raises(CapabilityError, match="affine"):
+        second.prepare(differentiated, theta, plan=plan)
+    # At D=2, the native rate for D*L is insufficient for D²*L.
+    wrong_rate = forward.plan(forward_only, [(2, 2), (0, 0), (0, 0)])
+    with pytest.raises(ValueError, match="dominated by rate"):
+        forward.prepare(forward_only, (2, 0, 0, 0), plan=wrong_rate)
+
+
+@pytest.mark.parametrize("wind", [-0.1, 0.1])
+def test_unchanged_upwind_subclass_keeps_cached_partials_and_joint_hvp(wind):
+    class NativeMesh(BoundedResidual):
+        pass
+
+    space = NativeMesh(
+        medium(initial_state=0, source_position=None, velocity=(wind, wind)),
+        interior_points=3,
+        time_steps=2,
+    )
+    method = time_integrator(
+        {"method": "strang-affine", "operator_tolerance": 1e-12},
+        device="cpu",
+        required=("joint_hvp",),
+    )
+    theta = (0.5, wind, wind, 0)
+    bounds = [(0.5, 0.5), (-0.1, 0.1), (-0.1, 0.1)]
+    plan = method.plan(space, bounds)
+    reference = -space.operator_at(0).toarray()
+    for cached in (None, space.transport_derivatives(), method.generator_partials(space, theta)):
+        np.testing.assert_allclose(space.transport_generator(theta, cached).toarray(), reference)
+        action = method.prepare(space, theta, cached, plan)
+        assert action.size == space.size
+
+
+def test_instance_override_invalidates_native_generator_cache_and_derivatives():
+    space = BoundedResidual(
+        medium(initial_state=0, source_position=None), interior_points=3, time_steps=2
+    )
+    settings = {"method": "strang-affine", "operator_tolerance": 1e-12}
+    method = time_integrator(settings, device="cpu")
+    theta = (0.5, 0, 0, 0)
+    plan = method.plan(space, [(0.5, 0.5), (0, 0), (0, 0)])
+    cached = method.generator_partials(space, theta, zero_velocity_signs=(1, 1))
+
+    def quadratic(self, at):
+        return BoundedResidual.transport_generator(self, (at[0] ** 2, 0, 0, at[3]))
+
+    space.transport_generator = MethodType(quadratic, space)
+    method.prepare(space, theta, plan=plan)
+    with pytest.raises(CapabilityError, match="Cached upwind"):
+        method.prepare(space, theta, cached, plan)
+    with pytest.raises(CapabilityError, match="generator_partials"):
+        space.generator_partials(theta, zero_velocity_signs=(1, 1))
+    with pytest.raises(CapabilityError, match="generator_partials"):
+        method.generator_partials(space, theta, zero_velocity_signs=(1, 1))
 
 
 @pytest.mark.parametrize(
