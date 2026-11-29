@@ -25,6 +25,16 @@ def generator():
     return sparse.csr_matrix([[-2.0, 2.0, 0.0], [1.0, -4.0, 3.0], [0.0, 2.0, -2.0]])
 
 
+@pytest.mark.parametrize("scale", [1.0, 1e308])
+def test_generator_balance_is_checked_before_row_sums_can_overflow(scale):
+    q = scale * np.array([[-1.0, 1.0], [1.0, -1.0]])
+    action = PositiveAffineAction(q, 0, step=1 / scale, rate=scale, degree=32)
+    np.testing.assert_allclose(action.apply([1, 1], [0, 0]), 1.0, rtol=3e-15)
+    q[0, 1] = 1.5 * scale
+    with pytest.raises(ValueError, match="row-zero"):
+        PositiveAffineAction(q, 0, step=1 / scale, rate=scale, degree=32)
+
+
 @pytest.mark.parametrize("name", ["alpha", "step", "rate", "degree"])
 def test_affine_step_rejects_masked_parameters(name):
     parameters = dict(alpha=0.0, step=0.1, rate=5.0, degree=14)

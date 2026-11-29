@@ -247,8 +247,28 @@ def hat_matrix(times, knots):
     """
     times = _time_coordinates(times, "Sample times")
     knots = _time_coordinates(knots, "P1 knots")
-    eye = np.eye(len(knots))
-    return np.column_stack([np.interp(times, knots, column) for column in eye])
+    if knots.ndim != 1 or not knots.size or not np.isfinite(knots).all():
+        raise ValueError("P1 requires finite knots")
+    times = np.atleast_1d(times)
+    if knots.size == 1:
+        if times.ndim != 1 or np.isnan(times).any():
+            raise ValueError("Expected a vector of sample times")
+        return np.ones((times.size, 1))
+    knots = _p1_knots(knots)
+    times = np.clip(times, knots[0], knots[-1])
+    if times.ndim != 1 or not np.isfinite(times).all():
+        raise ValueError("Expected a vector of sample times")
+    indices = np.minimum(np.searchsorted(knots, times, side="right") - 1, len(knots) - 2)
+    return _hat_values(times, knots, indices)
+
+
+def _hat_values(times, knots, indices):
+    lengths = knots[indices + 1] - knots[indices]
+    values = np.zeros((len(times), len(knots)))
+    rows = np.arange(len(times))
+    values[rows, indices] = (knots[indices + 1] - times) / lengths
+    values[rows, indices + 1] = (times - knots[indices]) / lengths
+    return values
 
 
 def _p1_knots(knots):
@@ -301,11 +321,14 @@ def h1_gram(knots, time_scale):
         or not np.isfinite(time_scale)
     ):
         raise ValueError("time_scale must be a finite real scalar")
+    time_scale = float(time_scale)
     result = np.zeros((len(knots), len(knots)))
     for j, length in enumerate(np.diff(knots)):
         local = length / 6 * np.array([[2.0, 1.0], [1.0, 2.0]])
-        local += time_scale**2 / length * np.array([[1.0, -1.0], [-1.0, 1.0]])
+        local += (time_scale / np.sqrt(length)) ** 2 * np.array([[1.0, -1.0], [-1.0, 1.0]])
         result[j : j + 2, j : j + 2] += local
+    if not np.isfinite(result).all():
+        raise ValueError("H1 Gram matrix exceeds the floating-point range")
     return result
 
 
@@ -380,13 +403,7 @@ class P1Basis:
         values : ndarray, shape (m, size)
             Безразмерные значения; столбцы следуют узлам базиса.
         """
-        times, knots, indices = self._intervals(times)
-        lengths = knots[indices + 1] - knots[indices]
-        values = np.zeros((len(times), self.size))
-        rows = np.arange(len(times))
-        values[rows, indices] = (knots[indices + 1] - times) / lengths
-        values[rows, indices + 1] = (times - knots[indices]) / lengths
-        return values
+        return _hat_values(*self._intervals(times))
 
     def derivatives(self, times):
         """Вычислить производные функций базиса по времени.

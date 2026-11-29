@@ -1,6 +1,7 @@
 """Чтение и объединение JSON-конфигураций с происхождением значений."""
 
 from __future__ import annotations
+from collections.abc import Mapping, Set
 
 import platform
 import re
@@ -287,7 +288,7 @@ def read_configs(files, *, config_root: str | Path | None = None) -> tuple[Confi
         Документы с нормализованными значениями в порядке files.
     """
     root = _root(config_root)
-    if isinstance(files, (str, bytes, Path)):
+    if isinstance(files, (str, bytes, Path, Mapping, Set)):
         raise ConfigError("files must be an ordered sequence of locators")
     documents = []
     for ordinal, raw in enumerate(files):
@@ -392,6 +393,8 @@ def compose_config(
     сохраняется. Доступность ресурсов проверяет verify_resources.
     """
     root = _root(config_root)
+    if isinstance(documents, (Mapping, Set)):
+        raise ConfigError("documents must be an ordered sequence")
     documents = tuple(documents)
     if not documents:
         raise ConfigError("at least one config is required")
@@ -515,7 +518,7 @@ def compose_config(
 
     defaults(tree["science"], declared_defaults, "/science")
     defaults(tree["execution"], _EXECUTION_DEFAULTS, "/execution")
-    if isinstance(overrides, str):
+    if isinstance(overrides, (str, bytes, Mapping, Set)):
         raise ConfigError("overrides must be an ordered sequence")
     parsed = []
     for index, spec in enumerate(overrides):

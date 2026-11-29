@@ -104,6 +104,94 @@ def test_rmse_of_one_error_is_its_magnitude(magnitude):
     assert build_metrics().score([magnitude], [0.0])["rmse"] == magnitude
 
 
+@pytest.mark.parametrize("dtype,base", [(np.int64, 2**53), (np.uint64, 2**64 - 8)])
+def test_counter_residuals_are_subtracted_before_rounding(dtype, base):
+    targets = np.array([base, base + 4], dtype=dtype)
+    pred = targets + 1
+    metrics = build_metrics(
+        [{"kind": kind, "parameters": {}} for kind in ("rmse", "mae", "bias", "mse")]
+    )
+    assert metrics.score(targets, pred) == dict(rmse=1, mae=1, bias=1, mse=1)
+    assert metrics.score(pred, targets)["bias"] == -1
+
+
+def test_integer_counter_compared_to_float_or_opposite_signedness():
+    a = np.array([2**63], dtype=np.uint64)
+    b = np.array([2**63 - 1], dtype=np.int64)
+    assert build_metrics().score(a, b) == dict(rmse=1, mae=1, bias=-1)
+    assert build_metrics().score(a.astype(float), b) == dict(rmse=1, mae=1, bias=-1)
+
+
+def test_metrics_reject_other_holdout_even_when_it_hides_all_scored_points():
+    pop, result = population()
+    smaller = pop.truth.target_mask.copy()
+    smaller[1] = False
+    panel = NetworkPanel(
+        pop.inputs.spec,
+        pop.inputs.times,
+        np.where(pop.inputs.visible, pop.inputs.values, pop.truth.values),
+        pop.inputs.row_present,
+        pop.inputs.original_observed,
+        ~pop.inputs.original_observed,
+    )
+    inputs, truth = conceal(
+        panel,
+        artificial_mask=smaller,
+        mit_mask=np.zeros_like(smaller),
+        protocol_id=pop.inputs.protocol_id,
+        population_id=pop.inputs.population_id,
+        population_kind=pop.inputs.population_kind,
+    )
+    with pytest.raises(DataContractError, match="holdout"):
+        evaluate_metrics(truth, result)
+    with pytest.raises(DataContractError, match="holdout"):
+        evaluate_metrics(pop.truth, result_from_inputs(inputs, panel.values))
+    # Explicit truth from an older client still rejects a visible control answer.
+    with pytest.raises(DataContractError, match="hidden"):
+        evaluate_metrics(
+            replace(pop.truth, visible_mask=None), result_from_inputs(inputs, panel.values)
+        )
+
+
+def test_panel_rejects_a_visible_counter_that_would_lose_one_event():
+    pop, _ = population()
+    template = pop.inputs
+    observed = np.ones(template.values.shape, dtype=bool)
+    counters = np.full(observed.shape, 2**53, dtype=np.int64)
+    counters[0] += 1
+    with pytest.raises(DataContractError, match="exactly in float64"):
+        NetworkPanel(template.spec, template.times, counters, observed, observed, ~observed)
+    observed[0] = False
+    panel = NetworkPanel(
+        template.spec,
+        template.times,
+        np.ma.array(counters, mask=~observed),
+        np.ones_like(observed),
+        observed,
+        ~observed,
+    )
+    assert np.isnan(panel.values[0]).all()
+    assert np.all(panel.values[1:] == 2**53)
+
+
+def test_grouped_metrics_intersect_availability_once():
+    pop, result = population()
+    calls = []
+
+    class CountAvailability(np.ndarray):
+        def __and__(self, other):
+            if other is result.availability:
+                calls.append(other)
+            return np.asarray(self) & other
+
+    # Instrument only the target mask so per-group operations on sliced
+    # arrays are unaffected.
+    object.__setattr__(pop.truth, "target_mask", pop.truth.target_mask.view(CountAvailability))
+    report = evaluate_metrics(pop.truth, result)
+    assert len(calls) == 1
+    assert report["available"] == sum(row["available"] for row in report["by_site_channel"])
+
+
 def test_one_overflowing_difference_has_representable_average_and_rmse():
     m = np.finfo(float).max
     scores = build_metrics().score([-m, 0, 0, 0], [m, 0, 0, 0])

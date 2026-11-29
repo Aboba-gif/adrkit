@@ -136,6 +136,7 @@ class StrangAffine:
     solve = staticmethod(solve_strang)
 
     def diagnostics(self, trajectory):
+        """Report the Poisson tail and the accumulated state truncation bound."""
         action = trajectory.affine
         return {
             "uniformization": {
@@ -149,9 +150,10 @@ class StrangAffine:
         }
 
     def valid(self, summary):
+        """Require a finite nonnegative state error bound and a tail within tolerance."""
         return (
-            np.isfinite(summary["polynomial_truncation_bound"])
-            and summary["uniformization"]["tail"] <= self.tolerance
+            0 <= summary["polynomial_truncation_bound"] < np.inf
+            and 0 <= summary["uniformization"]["tail"] <= self.tolerance
         )
 
 
@@ -177,7 +179,11 @@ class BackwardEuler:
     @staticmethod
     def _check_space(space):
         # This method rebuilds a BoundedSolver; a different stencil would be discarded.
-        if type(space) not in (BoundedResidual, BoundedSolver, CachedSolver):
+        if (
+            type(space) not in (BoundedResidual, BoundedSolver, CachedSolver)
+            or not _uses_upwind_transport(space)
+            or getattr(space.operator_at, "__func__", None) is not BoundedResidual.operator_at
+        ):
             raise CapabilityError("backward-euler requires the built-in rectangle-upwind space")
 
     def plan(self, space, bounds):
@@ -193,6 +199,7 @@ class BackwardEuler:
     def solve(self, action, initial, forcing, *, beta, load):
         """Advance with nonnegative interval-mean intensities at the assembled point source."""
         space = action.space
+        self._check_space(space)
         diffusion, vx, vy, alpha = action.coefficients
         if space.load is None or not np.array_equal(real_array(load, name="load"), space.load):
             raise ValueError(
@@ -232,6 +239,7 @@ class BackwardEuler:
         return solver.solve_controls(np.r_[0.0, forcing])
 
     def diagnostics(self, trajectory):
+        """Return the largest scaled step residual and the total number of nonlinear updates."""
         return {
             "max_scaled_residual": trajectory.max_scaled_residual,
             "residual_tolerance": self.tolerance,
@@ -239,6 +247,7 @@ class BackwardEuler:
         }
 
     def valid(self, summary):
+        """Check that the largest scaled step residual satisfies the configured tolerance."""
         return 0 <= summary["max_scaled_residual"] <= self.tolerance
 
 

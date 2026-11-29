@@ -4,7 +4,10 @@
 Интенсивность q в кг/с задаётся средним на каждом шаге. Коэффициент D постоянен.
 """
 
+import argparse
 from dataclasses import dataclass
+import json
+from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
@@ -102,7 +105,7 @@ class CrankNicolson:
         return Trajectory(states)
 
 
-def main():
+def main(settings=None):
     mesh = spatial_discretization("rectangle-upwind", (0, 1, 0, 1), spacing=0.125)
     model = dict(
         units=ADRUnits("m", "s", "kg/m^2"),
@@ -118,10 +121,15 @@ def main():
     space = mesh.assemble(model, time_steps=steps)
     forcing = np.r_[np.ones(steps // 2), np.zeros(steps // 2)]
     # На той же сетке и с тем же источником меняется только метод по времени.
-    for settings in (
-        {"method": "backward-euler", "residual_tolerance": 1e-12},
-        {"method": CrankNicolson},
-    ):
+    methods = (
+        (
+            {"method": "backward-euler", "residual_tolerance": 1e-12},
+            {"method": CrankNicolson},
+        )
+        if settings is None
+        else (settings,)
+    )
+    for settings in methods:
         method = time_integrator(settings, device="cpu", required=("forward",))
         action = method.prepare(space, (model["diffusion"], 0, 0, 0))
         trajectory = method.solve(action, space.initial_state, forcing, beta=0, load=space.load)
@@ -131,4 +139,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, help="JSON file with the time integrator settings")
+    args = parser.parse_args()
+    main(json.loads(args.config.read_text(encoding="utf-8"))["time"] if args.config else None)

@@ -141,8 +141,10 @@ class PositiveTikhonov:
         self.B = self._whiten(self.A)
         self.augmented = np.vstack((self.B, np.sqrt(alpha) * self.R))
         # Положительная диагональная замена переменных сохраняет покомпонентную неотрицательность.
-        self.column_scale = 1 / np.linalg.norm(self.augmented, axis=0)
-        self.C = self.augmented * self.column_scale
+        self._column_norm = np.hypot.reduce(self.augmented, axis=0)
+        if np.any(self._column_norm == 0) or not np.all(np.isfinite(self._column_norm)):
+            raise ValueError("Augmented column norm is not representable")
+        self.C = self.augmented / self._column_norm
         self.Q, self.U = qr(self.C, mode="economic")
         self.penalty_target = np.sqrt(alpha) * self.R @ self.theta0
 
@@ -187,17 +189,22 @@ class PositiveTikhonov:
             optimizer_success = bool(result.success)
         else:
             optimizer_success = True
-        theta = self.column_scale * z
+        theta = z / self._column_norm
         data_residual = self.B @ theta - white_y
         penalty_residual = self.R @ (theta - self.theta0)
-        grad = self.C.T @ np.r_[data_residual, np.sqrt(self.alpha) * penalty_residual]
-        projected = gradient_mapping(theta / self.column_scale, grad)
+        augmented_residual = np.r_[data_residual, np.sqrt(self.alpha) * penalty_residual]
+        grad = self.C.T @ augmented_residual
+        projected = gradient_mapping(theta * self._column_norm, grad)
         kkt = np.linalg.norm(projected, np.inf) / max(1, np.linalg.norm(rhs, np.inf))
         feasibility = max(0.0, -float(theta.min()))
-        residual2 = float(np.sum(data_residual**2))
-        penalty2 = float(np.sum(penalty_residual**2))
+        residual = float(np.hypot.reduce(data_residual, initial=0.0))
+        penalty = float(np.hypot.reduce(penalty_residual, initial=0.0))
+        total = float(np.hypot(residual, np.sqrt(self.alpha) * penalty))
+        objective = (0.5 * total) * total
         success = (
             optimizer_success
+            and np.isfinite(objective)
+            and np.isfinite(penalty)
             and feasibility <= self.feasibility_tolerance
             and kkt <= self.kkt_tolerance
         )
@@ -205,9 +212,9 @@ class PositiveTikhonov:
             status += "_failed_contract"
         return PositiveResult(
             theta,
-            0.5 * (residual2 + self.alpha * penalty2),
-            np.sqrt(residual2),
-            np.sqrt(penalty2),
+            objective,
+            residual,
+            penalty,
             status,
             success,
             float(kkt),

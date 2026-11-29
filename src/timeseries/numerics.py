@@ -37,8 +37,27 @@ def fill_linear(y: np.ndarray) -> tuple[np.ndarray, None]:
     standard_deviation : None
         Стандартное отклонение этим методом не оценивается.
     """
-    s = pd.Series(y)
-    return s.interpolate("linear", limit_direction="both").to_numpy(), None
+    out = np.ma.asarray(y, dtype=float).filled(np.nan).copy()
+    if out.ndim != 1:
+        raise ValueError("linear interpolation requires a one-dimensional series")
+    known = np.flatnonzero(~np.isnan(out))
+    missing = np.flatnonzero(np.isnan(out))
+    if missing.size and known.size:
+        upper = np.searchsorted(known, missing)
+        left = known[np.maximum(upper - 1, 0)]
+        right = known[np.minimum(upper, known.size - 1)]
+        width = right - left
+        w = np.divide(
+            missing - left, width, out=np.zeros_like(missing, dtype=float), where=width != 0
+        )
+        a, b = out[left], out[right]
+        opposite = np.signbit(a) != np.signbit(b)
+        # The convex form avoids overflow of b-a across zero. On the same
+        # side of zero the difference form also preserves equal endpoints.
+        out[missing[opposite]] = (1 - w[opposite]) * a[opposite] + w[opposite] * b[opposite]
+        same = ~opposite
+        out[missing[same]] = a[same] + w[same] * (b[same] - a[same])
+    return out, None
 
 
 def fill_pchip(y: np.ndarray) -> tuple[np.ndarray, None]:
@@ -58,11 +77,35 @@ def fill_pchip(y: np.ndarray) -> tuple[np.ndarray, None]:
     standard_deviation : None
         Стандартное отклонение этим методом не оценивается.
     """
-    obs = ~np.isnan(y)
-    x = np.arange(len(y))
-    f = PchipInterpolator(x[obs], y[obs], extrapolate=True)
-    out = y.copy()
-    out[~obs] = f(x[~obs])
+    out = np.ma.asarray(y, dtype=float).filled(np.nan).copy()
+    if out.ndim != 1:
+        raise ValueError("PCHIP requires a one-dimensional series")
+    obs = ~np.isnan(out)
+    x = np.arange(len(out))
+    values = out[obs]
+    if len(values) < 2 or not np.isfinite(values).all():
+        raise ValueError("PCHIP requires at least two finite observations and NaN for gaps")
+    if obs.all():
+        return out, None
+    # PCHIP commutes with multiplying all ordinates by a positive constant.
+    # Reserve exponent headroom for secant differences and reciprocal slopes.
+    exponent = int(np.frexp(np.max(np.abs(values)))[1])
+    if abs(exponent) <= np.finfo(float).maxexp // 2:
+        exponent = 0
+    if exponent:
+        with np.errstate(under="ignore"):
+            scaled = np.ldexp(values, -exponent)
+        if np.any((values != 0) & (np.abs(scaled) < np.finfo(float).tiny)):
+            raise FloatingPointError(
+                "PCHIP observations span too wide a range for float64 scaling"
+            )
+        values = scaled
+    with np.errstate(over="raise", invalid="raise"):
+        f = PchipInterpolator(x[obs], values, extrapolate=True)
+        estimates = f(x[~obs])
+        out[~obs] = np.ldexp(estimates, exponent) if exponent else estimates
+    if not np.isfinite(out).all():
+        raise FloatingPointError("PCHIP interpolation or extrapolation exceeds float64 range")
     return out, None
 
 
@@ -350,7 +393,7 @@ class KalmanDLM:
             roots[k] = _covariance_root(np.hstack((conditional, J @ roots[k + 1])))
         yhat = a_s @ Z
         R = np.exp(self.theta[-1])
-        sd = np.hypot(np.linalg.norm(Z @ roots, axis=1), np.sqrt(R))
+        sd = np.hypot.reduce(Z @ roots, axis=1, initial=np.sqrt(R))
         return yhat, sd
 
     def filter_only(self, y: np.ndarray, mode: str = "tail") -> tuple[np.ndarray, np.ndarray]:
@@ -400,7 +443,7 @@ class KalmanDLM:
         self._filter(yy, self.theta)
         yhat = self._at @ self.Z  # Прогноз до обновления по текущему наблюдению.
         R = np.exp(self.theta[-1])
-        sd = np.hypot(np.linalg.norm(self.Z @ self._predicted_roots, axis=1), np.sqrt(R))
+        sd = np.hypot.reduce(self.Z @ self._predicted_roots, axis=1, initial=np.sqrt(R))
         if mode == "head":
             yhat, sd = yhat[::-1], sd[::-1]
         return yhat, sd
@@ -573,7 +616,7 @@ class HGBFiller:
     def _features(self, y: np.ndarray, X: pd.DataFrame, use_leads: bool) -> pd.DataFrame:
         """Построить lag/lead целевого ряда и добавить выбранные столбцы X."""
         columns = self.covs + self.calendar
-        if _overlapping_hgb_features(self.lags, self.leads, columns):
+        if _overlapping_hgb_features(self.lags, self.leads if use_leads else (), columns):
             raise ValueError("hgb feature columns overlap each other or lag/lead names")
         s = pd.Series(y)
         F = {f"lag{l}": s.shift(l) for l in self.lags}

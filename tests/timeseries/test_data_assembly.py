@@ -13,6 +13,19 @@ from timeseries.data import build_data
 from timeseries.features import calendar_features
 
 
+@pytest.mark.parametrize("delimiter", ["\t", " "])
+def test_whitespace_csv_delimiter_preserves_timestamp_and_values(csv_case, delimiter):
+    specs, panel = csv_case()
+    path = Path(specs[0]["path"])
+    with path.open(newline="") as handle:
+        rows = list(csv.reader(handle))
+    with path.open("w", newline="") as handle:
+        csv.writer(handle, delimiter=delimiter).writerows(rows)
+    specs[0]["format"]["parameters"]["separator"] = delimiter
+    loaded = build_data(specs, panel_spec=panel).load().panel
+    np.testing.assert_array_equal(loaded.values[:, 0, 0], [10, np.nan, 14, 16])
+
+
 @pytest.mark.parametrize("shards", [1, 3, 7])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_csv_partition_order_does_not_change_panel(csv_case, shards, reverse):

@@ -100,39 +100,48 @@ class Quadrature:
             raise ValueError("Gauss order must be an integer >= 2")
 
 
-def _p1_observation_row(ages, durations, width, receiver, source, model, nodes, weights):
+def _p1_observation_row(time, knots, durations, width, receiver, source, model, nodes, weights):
     """Отклик линейных функций ячеек в координатах запаздывания."""
-    # В ячейке возраст источника u = t_obs - t_src лежит в [a, b].
-    a, b = ages[1:], ages[:-1]
-    cuts = _kernel_breakpoints(receiver, source, model, b[0])
+    origin = np.maximum(0.0, time - knots[1:])
+    covered = np.clip(time - knots[:-1], 0.0, durations)
+    cuts = _kernel_breakpoints(receiver, source, model, time - knots[0])
+    row = np.zeros(len(knots))
+    zero = np.zeros_like(covered)
+
+    def panels(anchor, bounds):
+        for left, right in zip(bounds[:-1], bounds[1:]):
+            yield from _kernel_panels(
+                left, right, anchor, receiver, source, model, nodes, weights, cuts
+            )
+
+    def add(active, kernel, age):
+        # age is measured back from the youngest visible emission in each cell.
+        right_hat = (covered[active, None] - age) / durations[active, None]
+        row[:-1][active] += np.sum(kernel * (1 - right_hat), axis=1)
+        row[1:][active] += np.sum(kernel * right_hat, axis=1)
+
     if width is None:
-        bounds = (np.maximum(0.0, a), b)
-    else:
-        # При запаздывании l из окна видна часть [a, b] внутри [l, l + width].
-        # Границы пересечения меняют формулу при l = a-width, a, b-width, b.
-        bounds = (
-            np.maximum(0.0, a - width),
-            np.maximum(0.0, np.minimum(a, b - width)),
-            np.maximum(0.0, np.maximum(a, b - width)),
-            b,
-        )
-    row = np.zeros(len(ages))
-    for left, right in zip(bounds[:-1], bounds[1:]):
-        for active, lag, weighted_kernel in _kernel_panels(
-            left, right, receiver, source, model, nodes, weights, cuts
-        ):
-            distance = b[active, None] - lag
-            if width is not None:
-                # Границы в координатах u-l сохраняют даже субмикросекундное
-                # окно. Среднее линейной функции равно её значению в середине.
-                lo = np.maximum(0.0, a[active, None] - lag)
-                hi = np.minimum(width, distance)
-                overlap = np.maximum(0.0, hi - lo)
-                weighted_kernel = weighted_kernel * (overlap / width)
-                distance = (distance - lo) - 0.5 * overlap
-            right_hat = distance / durations[active, None]
-            row[:-1][active] += np.sum(weighted_kernel * (1.0 - right_hat), axis=1)
-            row[1:][active] += np.sum(weighted_kernel * right_hat, axis=1)
+        for active, z, kernel in panels(origin, (zero, covered)):
+            add(active, kernel, z)
+        return row
+
+    # For lag < origin, the overlap grows from the youngest end of the
+    # source cell. Start at the observation window's left edge or lag zero.
+    start = np.where(
+        abs(time - width) < origin, (time - width) - np.minimum(knots[1:], time), origin - width
+    )
+    initial_overlap = np.maximum(0.0, -start)
+    length = np.minimum(width, origin)
+    ramp = np.clip(covered - initial_overlap, 0.0, length)
+    for active, z, kernel in panels(np.maximum(0.0, start), (zero, ramp, length)):
+        overlap = np.minimum(covered[active, None], initial_overlap[active, None] + z)
+        add(active, kernel * (overlap / width), overlap / 2)
+
+    # For lag >= origin, the overlap starts at local age z and ends at
+    # min(z + width, covered). A linear hat averages to its midpoint value.
+    for active, z, kernel in panels(origin, (zero, np.maximum(0.0, covered - width), covered)):
+        overlap = np.minimum(width, covered[active, None] - z)
+        add(active, kernel * (overlap / width), z + overlap / 2)
     return row
 
 
@@ -213,7 +222,8 @@ def p1_response(
         if time > knots[0]:
             width = None if sensors.windows is None else sensors.windows[row]
             matrix[row] = _p1_observation_row(
-                time - knots,
+                time,
+                knots,
                 durations,
                 width,
                 receiver,

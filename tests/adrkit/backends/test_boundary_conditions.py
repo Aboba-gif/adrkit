@@ -28,6 +28,73 @@ def model(**changes):
     return values
 
 
+@pytest.mark.parametrize("solver_type", [BoundedSolver, CachedSolver])
+@pytest.mark.parametrize("other_steps", [2, 3])
+def test_forcing_derivatives_require_the_matching_trajectory(solver_type, other_steps):
+    data = model(horizon=1.0)
+    solver = solver_type(data, interior_points=3, time_steps=2)
+    other = solver_type(dict(data, diffusion=0.9), interior_points=3, time_steps=other_steps)
+    forcing = np.ones((3, solver.size))
+    own = solver.solve_forcing(forcing)
+    foreign = other.solve_forcing(np.zeros((other.nt + 1, other.size)))
+    dual = np.zeros_like(forcing)
+    dual[-1] = 1 / solver.size
+    np.testing.assert_allclose(solver.tangent_forcing(own, forcing)[-1], 1.0)
+    np.testing.assert_allclose(solver.adjoint_forcing(own, dual).sum(), 1.0)
+    with pytest.raises(ValueError, match="trajectory"):
+        solver.tangent_forcing(foreign, forcing)
+    with pytest.raises(ValueError, match="trajectory"):
+        solver.adjoint_forcing(foreign, np.zeros_like(foreign.states))
+
+
+def test_saturated_reaction_preserves_resolved_step_derivatives():
+    gamma, c_star = 1e17, 1e-17
+    solver = BoundedSolver(
+        model(horizon=1, reaction_gamma=gamma, reaction_c_star=c_star),
+        interior_points=3,
+        time_steps=1,
+    )
+    for ratio in (-500.0, -20.0, -0.3, 0.0, 0.3, 20.0, 500.0):
+        state = np.full(solver.size, c_star * ratio)
+        expected = (gamma / np.cosh(ratio)) / np.cosh(ratio)
+        np.testing.assert_allclose(solver.reaction_derivative(state), expected, rtol=2e-14, atol=0)
+        diagonal = (solver.jacobian(state) - solver.dt * solver.operator_at(0)).diagonal()
+        np.testing.assert_allclose(diagonal, 1 + solver.dt * expected, rtol=2e-14)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-12])
+def test_source_position_in_units_of_a_cell(scale):
+    limits = np.array([0, 4, 0, 4]) * scale
+    settings = dict(interior_points=3, time_steps=1, domain=limits)
+    for x in (1.0, 1.4):
+        data = model(diffusion=0.25 * scale**2, source_position=np.array([x, 2]) * scale)
+        if x == 1.4:
+            with pytest.raises(ValueError, match="interior grid node"):
+                BoundedSolver(data, **settings)
+        else:
+            solver = BoundedSolver(data, **settings)
+            np.testing.assert_allclose(solver.xy[solver.source_index] / scale, [1, 2])
+
+
+@pytest.mark.parametrize("hidden", [1.0, 9.0])
+def test_masked_coordinate_and_residual_cannot_change_the_equation(hidden):
+    position = np.ma.array([hidden, 0.0], mask=[True, False])
+    with pytest.raises(ValueError, match="masked"):
+        BoundedSolver(model(source_position=position), interior_points=3, time_steps=1)
+    solver = BoundedSolver(model(), interior_points=3, time_steps=1)
+    state = np.zeros(solver.size)
+    masked = np.ma.array(state.copy(), mask=False)
+    masked[0] = hidden
+    masked.mask[0] = True
+    for replace in range(3):
+        inputs = [state, state, state]
+        inputs[replace] = masked
+        with pytest.raises(ValueError, match="masked"):
+            solver.residual_forcing(*inputs)
+    with pytest.raises(ValueError, match="masked"):
+        solver.jacobian(masked)
+
+
 @pytest.mark.parametrize("factory", [BoundedSolver, CachedSolver])
 def test_neumann_constant_state_and_spatial_weights(factory):
     solver = factory(

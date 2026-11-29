@@ -70,9 +70,7 @@ class FeatureValues:
         if not isinstance(self.panel_spec, PanelSpec):
             raise DataContractError("features require a PanelSpec binding")
         names = strings(self.names, "feature names")
-        units = tuple(self.units)
-        if len(units) != len(names) or any(type(u) is not str or not u.strip() for u in units):
-            raise DataContractError("one explicit unit per feature is required")
+        units = _feature_units(self.units, len(names))
         if self.context not in ("retrospective", "causal"):
             raise DataContractError("feature context must be retrospective or causal")
         layout = self.panel_spec.to_dict()
@@ -211,6 +209,15 @@ class FeatureSet:
         )
 
 
+def _feature_units(units, count):
+    if isinstance(units, (str, bytes)):
+        raise DataContractError("one explicit unit per feature is required")
+    units = tuple(units)
+    if len(units) != count or any(type(u) is not str or not u.strip() for u in units):
+        raise DataContractError("one explicit unit per feature is required")
+    return units
+
+
 def feature_from_function(*, names, units, transform, uses_future=None):
     """Создать набор признаков из пользовательской функции.
 
@@ -232,11 +239,9 @@ def feature_from_function(*, names, units, transform, uses_future=None):
         Один блок пользовательских признаков.
     """
     names = strings(names, "feature names")
-    units = tuple(units)
+    units = _feature_units(units, len(names))
     if (
-        len(units) != len(names)
-        or any(type(u) is not str or not u.strip() for u in units)
-        or not callable(transform)
+        not callable(transform)
         or uses_future not in (None, True, False)
         or (uses_future is not None and type(uses_future) is not bool)
     ):
@@ -470,7 +475,14 @@ def calendar_features(components):
         """Вычислить календарные столбцы и повторить их для каждого поста."""
         index = pd.DatetimeIndex(inputs.times)
         hour = (
-            index.hour.to_numpy() + index.minute.to_numpy() / 60 + index.second.to_numpy() / 3600
+            index.hour.to_numpy()
+            + index.minute.to_numpy() / 60
+            + (
+                index.second.to_numpy()
+                + index.microsecond.to_numpy() * 1e-6
+                + index.nanosecond.to_numpy() * 1e-9
+            )
+            / 3600
         )
         day = index.day_of_year.to_numpy()
         values = {

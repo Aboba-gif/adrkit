@@ -3,6 +3,7 @@
 from copy import deepcopy
 
 import numpy as np
+import pytest
 
 from adrkit.contracts import MapCapabilities
 from adrkit.inverse.objectives import compose_maps
@@ -10,6 +11,19 @@ from adrkit.predictions import grid_observation
 from adrkit.observations.grid import observation_map
 from adrkit.selection import Selection
 from adrkit.spaces import ArraySpace
+
+
+@pytest.mark.parametrize("temporal", [False, True])
+def test_observation_weights_may_not_take_values_from_a_masked_buffer(temporal):
+    domain = ArraySpace((2, 2), axes=("time", "node"), coordinates=((0, 1), (0, 1)), units="C")
+    codomain = ArraySpace((1,), axes=("sensor",), coordinates=((0,),), units="C")
+    for hidden in (0, 100):
+        masked = np.ma.array([[1.0, hidden]], mask=[[False, True]])
+        weights = ([[1, 0]], masked) if temporal else (masked, [[1, 0]])
+        with pytest.raises(ValueError, match="masked"):
+            grid_observation(*weights, state_space=domain, codomain=codomain)
+        with pytest.raises(ValueError, match="masked"):
+            observation_map(*weights, domain=domain, codomain=codomain)
 
 
 def test_grid_weights_row_order_and_covector_have_no_extra_metric():

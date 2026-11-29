@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from adrkit._numeric import _contains_masked_values
 from adrkit.spaces import ArraySpace
 
 
@@ -19,6 +20,8 @@ class Selection:
     def __init__(self, indices, full_layout):
         if not isinstance(full_layout, ArraySpace) or len(full_layout.shape) != 1:
             raise ValueError("Selection requires a one-dimensional ArraySpace layout")
+        if _contains_masked_values(indices):
+            raise ValueError("Selection indices contain masked values")
         indices = np.asarray(indices)
         if (
             indices.ndim != 1

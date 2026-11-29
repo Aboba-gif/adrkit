@@ -37,12 +37,13 @@ def inputs(
     start="2020-01-01",
     stop="2020-01-01 08:00",
     timezone=None,
+    frequency="1h",
 ):
     spec = PanelSpec(
         dict(
             start=start,
             stop=stop,
-            frequency="1h",
+            frequency=frequency,
             origin=start,
             clock="naive" if timezone is None else "localized",
             timezone=timezone,
@@ -58,7 +59,7 @@ def inputs(
         pd.date_range(
             clock_timestamp(start, spec.to_dict()),
             clock_timestamp(stop, spec.to_dict()),
-            freq="1h",
+            freq=frequency,
             inclusive="left",
         )
     )
@@ -81,6 +82,58 @@ def inputs(
         population_kind=kind,
     )
     return panel, masked, truth
+
+
+@pytest.mark.parametrize("ns", [500_000_000, 123_456_789, 1])
+def test_calendar_hour_keeps_subsecond_phase(ns):
+    t = pd.Timestamp("2020-01-01")
+    _, panel, _ = inputs(
+        start=str(t), stop=str(t + pd.Timedelta(2 * ns, unit="ns")), frequency=f"{ns}ns"
+    )
+    features = calendar_features(["hour", "hour_sin"]).transform(panel)
+    hour = ns * 1e-9 / 3600
+    np.testing.assert_allclose(
+        features.values[1, 0], [hour, np.sin(2 * np.pi * hour / 24)], rtol=1e-15, atol=0
+    )
+
+
+def test_one_units_string_is_not_two_feature_units():
+    _, panel, _ = inputs()
+    transform = lambda v: np.zeros(v.values.shape)
+    with pytest.raises(DataContractError, match="unit"):
+        feature_from_function(names=["p1", "p2"], units="Pa", transform=transform)
+    values = feature_from_function(
+        names=["p1", "p2"], units=["Pa", "Pa"], transform=transform
+    ).transform(panel)
+    with pytest.raises(DataContractError, match="unit"):
+        replace(values, units="Pa")
+
+
+def test_disabled_hgb_lead_allows_the_same_external_feature():
+    parameters = HGBParameters(
+        **estimator_parameters(),
+        lags=(1,),
+        leads=(2,),
+        covs=("lead2",),
+        calendar=(),
+        use_leads=False,
+    )
+    with pytest.raises(DataContractError, match="overlap"):
+        replace(parameters, use_leads=True)
+    x = pd.DataFrame({"lead2": np.arange(24.0)})
+    y = np.arange(24.0)
+    y[7] = np.nan
+
+    def filled(leads):
+        method = HGBFiller(
+            [1], leads, ["lead2"], [], {"random_state": 71, "max_iter": 3, "min_samples_leaf": 2}
+        )
+        return method.fit(y, x, use_leads=False).fill(y, x)[0]
+
+    with threadpool_limits(limits=1):
+        actual, expected = filled([2]), filled([])
+    assert np.isfinite(actual[7])
+    np.testing.assert_array_equal(actual, expected)
 
 
 def test_composed_features_retain_order_signed_scale_units_and_mask():

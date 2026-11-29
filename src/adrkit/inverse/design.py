@@ -497,10 +497,12 @@ class BallMaximum:
 
     @property
     def certified(self):
+        """Наличие строгой численной границы погрешности максимума."""
         return False
 
     @property
     def converged_estimate(self):
+        """Достигнут ли критерий сходимости при оценке максимума."""
         return self.status in {
             "constant_estimate",
             "hard_case_estimate",
@@ -684,10 +686,12 @@ class AffineRisk:
 
     @property
     def converged_estimate(self):
+        """Признак сходимости при оценке робастной составляющей риска."""
         return self.robust.converged_estimate
 
     @property
     def certified(self):
+        """Наличие строгой численной границы погрешности оценки риска."""
         return False
 
 
@@ -887,6 +891,7 @@ class DesignCandidate:
 
     @property
     def risks(self):
+        """Словарь оценок риска кандидата по целям."""
         return dict(self._risks)
 
 
@@ -902,6 +907,7 @@ class DesignRank:
 
     @property
     def normalized(self):
+        """Словарь нормированных рисков по целям."""
         return dict(self._normalized)
 
 
@@ -918,6 +924,7 @@ class BudgetSelection:
 
     @property
     def goal_winners(self):
+        """Идентификаторы победителей по отдельным целям при заданном бюджете."""
         return dict(self._goal_winners)
 
 

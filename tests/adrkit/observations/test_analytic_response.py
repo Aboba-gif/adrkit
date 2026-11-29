@@ -27,6 +27,76 @@ def spaces(basis, count):
     )
 
 
+@pytest.mark.parametrize("order", [12, 24, 48])
+@pytest.mark.parametrize(
+    ("left", "right", "observed", "diffusion"),
+    [(7e-12, 8e-12, 86400.0, 1e-6), (0, 1e-8, 1.7e9, 1e-15)],
+)
+def test_short_emission_at_late_sensor_preserves_p0_and_p1_unit_mass(
+    order, left, right, observed, diffusion
+):
+    position = [0.0, 0.0]
+    duration = right - left
+    basis = P1Basis([left, right], time_unit="s")
+    model = Transport(diffusion, (0, 0), 0, 1)
+    response = observation_matrix([observed], [position], position, basis.knots, model, order)
+    exact = np.log1p(2 * diffusion * duration / (1 + 2 * diffusion * (observed - right)))
+    exact /= 4 * np.pi * diffusion * duration
+    assert_allclose(response[0, 0] / duration, exact, rtol=2e-14)
+
+    # Each endpoint hat is a separate unit-mass triangular source.
+    for width in (None, 0.25):
+        sensors = SensorSpec([observed], [position], windows=None if width is None else [width])
+        matrix = p1_response(
+            basis,
+            sensors,
+            model,
+            SpatialSource(position),
+            quadrature=Quadrature(order),
+            coefficient_scale=1,
+            **spaces(basis, 1),
+        ).predict.matrix
+        for index in (0, 1):
+
+            def emission_response(z):
+                lag = observed - (left + z * duration)
+                variance = 1 + 2 * diffusion * lag
+                if width is None:
+                    kernel = 1 / (2 * np.pi * variance)
+                else:
+                    kernel = -np.log1p(-2 * diffusion * width / variance)
+                    kernel /= 4 * np.pi * diffusion * width
+                return 2 * (z if index else 1 - z) * kernel
+
+            reference = quad(emission_response, 0, 1, epsabs=1e-14)[0]
+            assert_allclose(matrix[0, index] * (2 / duration), reference, rtol=2e-14)
+
+
+@pytest.mark.parametrize("window", [1e9, 2e9])
+def test_long_observation_window_resolves_the_kernel_at_zero_lag(window):
+    observed, duration = 1e9, 1e-8
+    position = [0, 0]
+    basis = P1Basis([0.0, duration], time_unit="s")
+    model = Transport(1, (0, 0), 0, 1e-4)
+    matrix = p1_response(
+        basis,
+        SensorSpec([observed], [position], windows=[window]),
+        model,
+        SpatialSource(position),
+        quadrature=Quadrature(24),
+        coefficient_scale=1,
+        **spaces(basis, 1),
+    ).predict.matrix
+    # Integrate the collocated heat kernel in observation time first.
+    reference = quad(
+        lambda z: np.log1p(2 * (observed - z * duration) / model.footprint**2)
+        / (4 * np.pi * window),
+        0,
+        1,
+    )[0]
+    assert_allclose(matrix.sum() / duration, reference, rtol=2e-14)
+
+
 @pytest.mark.parametrize("windows", [None, [0.6, 1.5, 0.8, 0.4]])
 def test_kernel_hat_quadrature_against_independent_integrals(windows):
     basis = P1Basis([0.0, 0.3, 1.2, 2.0], time_unit="s")

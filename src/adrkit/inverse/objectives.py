@@ -33,11 +33,12 @@ class _Composition:
 
     def _linearization_points(self, at):
         point = self.stages[0].domain.array(at, copy=True)
-        for stage in self.stages:
+        for stage in self.stages[:-1]:
             # An external prediction may modify its input before the derivative uses it.
             next_point = self._predict_stage(stage, point.copy())
             yield stage, point
             point = next_point
+        yield self.stages[-1], point
 
     def jvp(self, at, direction):
         h = self.stages[0].domain.array(direction, copy=True)

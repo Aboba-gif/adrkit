@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 import json
 from typing import Callable
 
@@ -86,7 +87,13 @@ class Metric:
             return None
         vectors = []
         for name, raw in (("target", target), ("prediction", prediction)):
-            vector = raw.data[available].astype(float, copy=False)
+            vector = raw.data[available]
+            # Keep large counters exact until subtraction; ordinary callback
+            # inputs retain their floating-point representation.
+            if vector.dtype.kind not in "iu" or (
+                int(vector.min()) >= -(2**53) and int(vector.max()) <= 2**53
+            ):
+                vector = vector.astype(float, copy=False)
             if not np.isfinite(vector).all():
                 raise DataContractError(f"metric {name} must be finite")
             vector.setflags(write=False)
@@ -244,7 +251,21 @@ def _builtin(name, calculate, unit="channel"):
 def _mean_error(target, prediction, *, kind):
     # Halve only if a difference itself overflows. Its contribution to the
     # average may still be representable.
-    error = prediction - target
+    if target.dtype.kind in "iu" and prediction.dtype.kind in "iu":
+        error = np.subtract(prediction, target, dtype=object).astype(float)
+    elif target.dtype.kind in "iu" or prediction.dtype.kind in "iu":
+        # Python integers avoid wraparound, including mixed signed/unsigned
+        # pairs. A binary64 value paired with a counter is also exact here.
+        error = np.fromiter(
+            (
+                float(Fraction(p) - Fraction(t))
+                for p, t in zip(prediction.tolist(), target.tolist())
+            ),
+            dtype=float,
+            count=target.size,
+        )
+    else:
+        error = prediction - target
     factor = 1.0
     if not np.isfinite(error).all():
         error = 0.5 * prediction - 0.5 * target
@@ -387,13 +408,20 @@ def evaluate_metrics(truth, result, *, metrics=None):
     ):
         raise DataContractError("evaluation requires bound truth and prediction layouts")
     result.require_binding(truth)
+    observed = result.status == "observed"
+    if truth.visible_mask is not None:
+        if not np.array_equal(observed, truth.visible_mask):
+            raise DataContractError("prediction and truth have different holdout mask bindings")
+    elif np.any(observed & truth.target_mask):
+        raise DataContractError("control targets must be hidden from the prediction")
     metrics = build_metrics() if metrics is None else metrics
     if not isinstance(metrics, MetricSet):
         raise DataContractError("evaluation metrics must be a MetricSet")
     layout = truth.spec.to_dict()
     requested = truth.target_mask
     known = requested & np.isfinite(truth.values)
-    scored = known & result.availability
+    available = requested & result.availability
+    scored = known & available
 
     def group(selection, unit):
         """Подсчитать контрольные точки и метрики выбранной группы в её единице."""
@@ -401,7 +429,7 @@ def evaluate_metrics(truth, result, *, metrics=None):
         return dict(
             requested=int(requested[selection].sum()),
             known_truth=int(known[selection].sum()),
-            available=int((requested & result.availability)[selection].sum()),
+            available=int(available[selection].sum()),
             scored=int(mask.sum()),
             unit=unit,
             metric_units=metrics.units(unit),
@@ -428,7 +456,7 @@ def evaluate_metrics(truth, result, *, metrics=None):
         flat = dict(
             requested=int(requested.sum()),
             known_truth=int(known.sum()),
-            available=int((requested & result.availability).sum()),
+            available=int(available.sum()),
             scored=int(scored.sum()),
             unit=None,
             metric_units={metric.name: None for metric in metrics.metrics},

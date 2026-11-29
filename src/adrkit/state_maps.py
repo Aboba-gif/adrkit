@@ -123,7 +123,7 @@ class _TrajectoryMap:
 
         def matvec(h):
             h = self.domain.array(
-                np.asarray(h).reshape(self.domain.shape), name="direction", copy=True
+                np.asanyarray(h).reshape(self.domain.shape), name="direction", copy=True
             )
             return self.codomain.array(
                 tangent(trajectory, h), name="JVP output", copy=True
@@ -131,7 +131,7 @@ class _TrajectoryMap:
 
         def rmatvec(z):
             z = self.codomain.array(
-                np.asarray(z).reshape(self.codomain.shape), name="cotangent", copy=True
+                np.asanyarray(z).reshape(self.codomain.shape), name="cotangent", copy=True
             )
             return self.domain.array(pullback(trajectory, z), name="VJP output", copy=True).ravel()
 

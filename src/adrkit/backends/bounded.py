@@ -1,13 +1,14 @@
 """Разностная ADR на прямоугольнике с однородными граничными условиями."""
 
 from copy import copy, deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from operator import index
+from uuid import UUID, uuid4
 import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import splu
 from adrkit._discretization import declares_for, transport_bounds, transport_coefficients
-from adrkit._numeric import real_array
+from adrkit._numeric import _contains_masked_values, real_array, real_scalar
 from adrkit.coefficients import (
     ADRUnits,
     ReactionLaw,
@@ -91,6 +92,7 @@ class StateTrajectory:
     states: np.ndarray
     max_scaled_residual: float
     nonlinear_iterations: int
+    _owner: UUID | None = field(default=None, repr=False, compare=False)
 
 
 class BoundedResidual:
@@ -295,15 +297,22 @@ class BoundedResidual:
         source = model.get("source_position", [0.0, 0.0])
         self.load = self.source_index = None
         if source is not None:
-            source = np.asarray(source, dtype=float)
+            source = real_array(source, name="source_position")
             if source.shape != (2,) or not np.isfinite(source).all():
                 raise ValueError("A finite source position in two dimensions is required.")
             if not (xmin < source[0] < xmax and ymin < source[1] < ymax):
                 raise ValueError("The point source must lie strictly inside the rectangle")
-            distances = np.max(np.abs(self.xy - source), axis=1)
+            spacing = np.array([self.hx, self.hy])
+            offsets = np.abs(self.xy - source)
+            distances = np.max(offsets / spacing, axis=1)
             self.source_index = int(np.argmin(distances))
-            if distances[self.source_index] > 1e-10 * max(1.0, self.hx, self.hy):
-                raise ValueError("The point source must coincide with an interior grid node.")
+            tolerance = np.minimum(
+                spacing / 8, np.maximum(1e-10 * spacing, 2 * np.abs(np.spacing(source)))
+            )
+            if np.any(offsets[self.source_index] > tolerance):
+                raise ValueError(
+                    "The point source must coincide with a strictly interior grid node."
+                )
             source_y, source_x = divmod(self.source_index, self.nx)
             if self.boundary_condition == "neumann" and (
                 source_x in (0, self.nx - 1) or source_y in (0, self.ny - 1)
@@ -638,7 +647,7 @@ class BoundedResidual:
     def transport_generator(self, theta, partials=None):
         """Assemble Q = -L for constant (D, vx, vy); growth is handled by the time method.
 
-        Cached derivatives of Q or L must belong to the current velocity sector.
+        Cached derivatives of Q or L must belong to this stencil and velocity sector.
         """
         theta = transport_coefficients(theta)
         if partials is None:
@@ -647,10 +656,29 @@ class BoundedResidual:
         else:
             if "velocity_x" in partials:
                 partials = _generator_partials(partials)
+            if set(partials) != {"diffusion", "v_x", "v_y"} or any(
+                not sparse.issparse(matrix) or matrix.shape != (self.size, self.size)
+                for matrix in partials.values()
+            ):
+                raise ValueError("Cached partials must be sparse matrices on this spatial grid")
+            signs = []
             for speed, name in zip(theta[1:3], ("v_x", "v_y")):
                 if np.any(np.sign(speed) * partials[name].diagonal() > 0):
                     raise ValueError(
                         f"Upwind partial for {name} is from the wrong velocity sector"
+                    )
+                # At zero speed either branch is valid. Read its sign at an interior node.
+                center = self.nx + 1
+                signs.append(int(-np.sign(partials[name][center, center])))
+            key = (self.nx, self.ny, self.hx, self.hy, self.boundary_condition, *signs)
+            cached_key, expected = getattr(self, "_cached_stencil", (None, None))
+            if cached_key != key:
+                expected = self._upwind_partials(theta, signs)
+                self._cached_stencil = (key, expected)
+            for name, matrix in expected.items():
+                if (partials[name] != matrix).nnz:
+                    raise ValueError(
+                        "Cached partials must match the spatial grid and velocity sector"
                     )
         return sum(theta[j] * partials[name] for j, name in enumerate(("diffusion", "v_x", "v_y")))
 
@@ -676,6 +704,8 @@ class BoundedResidual:
             Реакция с добавочным StateResidual в единицах
             концентрация/время.
         """
+        if _contains_masked_values(state):
+            raise ValueError("Reaction state contains masked values")
         if self._reaction_law is not None:
             step = self._step(time_index)
             result = self._reaction_law.evaluate(
@@ -683,7 +713,8 @@ class BoundedResidual:
             )
         else:
             gamma, c_star = self._reaction_parameters(time_index)
-            result = gamma * c_star * np.tanh(state / c_star)
+            with np.errstate(over="ignore", under="ignore"):
+                result = gamma * (c_star * np.tanh(state / c_star))
         if self._state_residual_law is not None:
             step = self._step(time_index)
             result = result + self._state_residual_law.evaluate(
@@ -707,13 +738,18 @@ class BoundedResidual:
             Локальная производная в обратных единицах времени;
             StateResidual не включён.
         """
+        if _contains_masked_values(state):
+            raise ValueError("Reaction state contains masked values")
         if self._reaction_law is not None:
             step = self._step(time_index)
             return self._reaction_law.evaluate(
                 state, self.xy, self.time_origin + self.times[step + 1], derivative=True
             )
         gamma, c_star = self._reaction_parameters(time_index)
-        return gamma * (1 - np.tanh(state / c_star) ** 2)
+        with np.errstate(over="ignore", under="ignore"):
+            exp = np.exp(-np.abs(state / c_star))
+            sech = 2 * exp / (1 + exp * exp)
+            return (gamma * sech) * sech
 
     def jacobian(self, state, time_index=None):
         """Построить якобиан невязки по следующему состоянию.
@@ -764,11 +800,11 @@ class BoundedResidual:
         """
         if self.load is None:
             raise CapabilityError("No point-source load configured; use residual_forcing")
-        return (
-            self._base_at(time_index) @ next_state
-            + self.dt * self.reaction(next_state, time_index)
-            - previous_state
-            - self.dt * self.load * control_right
+        return self.residual_forcing(
+            next_state,
+            previous_state,
+            self.load * real_scalar(control_right, name="control_right"),
+            time_index,
         )
 
     def residual_forcing(self, next_state, previous_state, forcing, time_index=None):
@@ -788,13 +824,11 @@ class BoundedResidual:
         residual : ndarray, shape (size,)
             Невязка неявного шага в единицах концентрации.
         """
-        forcing = np.asarray(forcing)
-        if (
-            forcing.shape != (self.size,)
-            or forcing.dtype.kind not in "iuf"
-            or not np.isfinite(forcing).all()
-        ):
-            raise ValueError("A finite spatial forcing vector is required")
+        forcing = real_array(forcing, name="Spatial forcing")
+        next_state = real_array(next_state, name="Next state")
+        previous_state = real_array(previous_state, name="Previous state")
+        if any(v.shape != (self.size,) for v in (forcing, next_state, previous_state)):
+            raise ValueError("States and spatial forcing must have shape (size,)")
         return (
             self._base_at(time_index) @ next_state
             + self.dt * self.reaction(next_state, time_index)
@@ -880,6 +914,7 @@ class BoundedSolver(BoundedResidual):
         self.max_backtracks = int(max_backtracks)
         self.backtrack_factor = float(backtrack_factor)
         self.initial_guess = initial_guess
+        self._trajectory_owner = uuid4()
 
     def solve_controls(self, controls):
         """Решить уравнение с точечным источником.
@@ -958,12 +993,10 @@ class BoundedSolver(BoundedResidual):
                 if self.initial_guess is None:
                     state = states[n].copy()
                 else:
-                    guess = np.asarray(self.initial_guess(rhs.copy(), states[n].copy(), n))
-                    if (
-                        guess.shape != (self.size,)
-                        or guess.dtype.kind not in "iuf"
-                        or not np.isfinite(guess).all()
-                    ):
+                    guess = real_array(
+                        self.initial_guess(rhs.copy(), states[n].copy(), n), name="initial_guess"
+                    )
+                    if guess.shape != (self.size,):
                         raise ValueError(
                             "initial_guess must return a finite real vector of shape (size,)"
                         )
@@ -990,7 +1023,9 @@ class BoundedSolver(BoundedResidual):
                     total_iterations += 1
             states[n + 1] = state
             max_residual = max(max_residual, scaled)
-        return StateTrajectory(states, float(max_residual), total_iterations)
+        return StateTrajectory(
+            states, float(max_residual), total_iterations, self._trajectory_owner
+        )
 
     def _derivative_solve(self, rhs, at_state, transpose=False, time_index=None):
         lu = (
@@ -1053,6 +1088,7 @@ class BoundedSolver(BoundedResidual):
         return self._tangent_steps(forward, lambda k: self.dt * forcing[k])
 
     def _tangent_steps(self, forward, contribution):
+        self._check_trajectory(forward)
         states = np.zeros_like(forward.states)
         with np.errstate(over="ignore", invalid="ignore"):
             for n in range(self.nt):
@@ -1109,6 +1145,7 @@ class BoundedSolver(BoundedResidual):
         return self._adjoint_steps(forward, state_derivative, point_source=False)
 
     def _adjoint_steps(self, forward, state_derivative, *, point_source):
+        self._check_trajectory(forward)
         state_derivative = real_array(state_derivative, name="State cotangent")
         if state_derivative.shape != forward.states.shape:
             raise ValueError("State cotangent must match the trajectory.")
@@ -1124,6 +1161,14 @@ class BoundedSolver(BoundedResidual):
                         f"Adjoint solve failed at time step {n}: non-finite gradient"
                     )
         return gradient
+
+    def _check_trajectory(self, forward):
+        if (
+            not isinstance(forward, StateTrajectory)
+            or forward._owner != self._trajectory_owner
+            or forward.states.shape != (self.nt + 1, self.size)
+        ):
+            raise ValueError("The trajectory must come from this solver and its time grid")
 
     def snapshot(self):
         """Получить независимые данные и настройки решателя.

@@ -4,18 +4,27 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from adrkit._numeric import real_array
 from adrkit.contracts import MapCapabilities
 from adrkit.sources import P1Basis
 from adrkit.spaces import ArraySpace
 
 
 def _real_array(value, name):
-    if np.iscomplexobj(value):
-        raise ValueError(f"{name} must be real")
-    result = np.array(value, dtype=float, copy=True)
-    if not np.isfinite(result).all():
-        raise ValueError(f"{name} must be finite")
-    return result
+    return real_array(value, name=name, copy=True)
+
+
+def _history_intervals(times, origin, end):
+    """Yield the solver index and physical endpoints of disclosed portions of steps."""
+    duration = end - origin
+    for k, (a, b) in enumerate(zip(times[:-1], times[1:]), start=1):
+        if a >= duration:
+            break
+        left = origin + a
+        right = end if b >= duration else origin + b
+        if right <= left:
+            raise ValueError("History interval is unresolved on the physical clock")
+        yield k, float(left), float(right)
 
 
 def interval_hat_integrals(basis, edges):
@@ -101,28 +110,26 @@ class IntervalAverageLoad:
             or q_reference <= 0
         ):
             raise ValueError("increasing state times starting at zero and positive Qref required")
-        edges = times + origin
         knots = basis.knots
-        if edges[0] > knots[0] or not np.isclose(
-            edges[-1], knots[-1], rtol=0, atol=32 * np.finfo(float).eps * max(1.0, abs(knots[-1]))
-        ):
+        local_knots = knots - origin
+        dt = np.diff(times)
+        horizon_tolerance = min(
+            8 * np.finfo(float).eps * times[-1], dt[-1] / 4, (knots[-1] - knots[-2]) / 4
+        )
+        if local_knots[0] < 0 or abs(times[-1] - local_knots[-1]) > horizon_tolerance:
             raise ValueError("state clock must include history and end at the unknown horizon")
         if not callable(history_integral):
             raise TypeError("history_integral must be an explicit definite-integral callable")
-        dt = np.diff(times)
         matrix = np.zeros((len(times), basis.size))
-        matrix[1:] = interval_hat_integrals(basis, edges) / dt[:, None]
+        local_basis = P1Basis(local_knots, time_unit=basis.time_unit)
+        matrix[1:] = interval_hat_integrals(local_basis, times) / dt[:, None]
         offset = np.zeros(len(times))
         offset[0] = history_initial
-        for k, (left, right) in enumerate(zip(edges[:-1], edges[1:]), start=1):
-            right = min(right, knots[0])
-            if left < right:
-                integral = _real_array(
-                    history_integral(float(left), float(right)), "history integral"
-                )
-                if integral.shape != ():
-                    raise ValueError("history integral must return a scalar")
-                offset[k] = integral.item() / dt[k - 1]
+        for k, left, right in _history_intervals(times, origin, knots[0]):
+            integral = _real_array(history_integral(left, right), "history integral")
+            if integral.shape != ():
+                raise ValueError("history integral must return a scalar")
+            offset[k] = integral.item() / dt[k - 1]
         self.domain = ArraySpace(
             (basis.size,), axes=("coefficient",), coordinates=(knots,), units="dimensionless"
         )
@@ -262,7 +269,7 @@ class DisclosedHistory:
             if len(pair) != 2:
                 raise ValueError("History intervals require two endpoints")
             left, right = (_history_scalar(value, "history endpoint") for value in pair)
-            if left >= right or right > end + 1e-12:
+            if left >= right or right > end:
                 raise ValueError(
                     "History intervals must increase and contain no undisclosed future"
                 )
@@ -294,13 +301,18 @@ class DisclosedHistory:
 
         Notes
         -----
+        Пустой интервал в пределах истории имеет нулевой интеграл.
         Точное совпадение имеет приоритет. Иначе требуется единственное
         совпадение концов с абсолютным допуском 1e-12.
         Интегралы незарегистрированных подынтервалов не вычисляются.
         """
         left, right = (_history_scalar(value, "history endpoint") for value in (left, right))
-        if right > self.end + 1e-12:
+        if left > right:
+            raise ValueError("History integration endpoints must be ordered")
+        if right > self.end:
             raise ValueError("Estimator requested undisclosed future source")
+        if left == right:
+            return 0.0
         requested = (left, right)
         for interval, value in zip(self.intervals, self.integrals):
             if interval == requested:
@@ -364,10 +376,7 @@ def disclose_history(source, state_times, origin, *, end=0.0):
         raise ValueError(
             "History state times must increase from zero with origin no later than end"
         )
-    edges = _real_array(times + origin, "history physical clock")
-    intervals = tuple(
-        (float(a), float(min(b, end))) for a, b in zip(edges[:-1], edges[1:]) if a < min(b, end)
-    )
+    intervals = tuple((left, right) for _, left, right in _history_intervals(times, origin, end))
     values = tuple(
         _history_scalar(source.integral(a, b), "history integral") for a, b in intervals
     )

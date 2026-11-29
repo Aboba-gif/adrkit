@@ -37,11 +37,15 @@ def symmetric_psd_matrix(value, size, *, name, copy=False):
     matrix = real_array(value, name=name, copy=copy)
     if matrix.shape != (size, size) or size == 0:
         raise ValueError(f"{name} must have nonempty shape ({size}, {size})")
-    if not np.allclose(matrix, matrix.T, rtol=1e-12, atol=1e-14):
+    scale = np.abs(matrix).max()
+    if scale == 0:
+        return matrix, 0.0
+    scaled = matrix / scale
+    if not np.allclose(scaled, scaled.T, rtol=1e-12, atol=1e-14):
         raise ValueError(f"{name} must be symmetric")
     # Допуск учитывает округление собственных значений; исходная матрица сохраняется.
-    tolerance = 100 * np.finfo(float).eps * max(1.0, np.linalg.norm(matrix, 2))
-    symmetric_part = 0.5 * matrix + 0.5 * matrix.T
-    if np.linalg.eigvalsh(symmetric_part).min() < -tolerance:
+    eigenvalues = np.linalg.eigvalsh(0.5 * (scaled + scaled.T))
+    tolerance = 100 * np.finfo(float).eps * np.max(np.abs(eigenvalues))
+    if eigenvalues.min() < -tolerance:
         raise ValueError(f"{name} must be positive semidefinite")
-    return matrix, tolerance
+    return matrix, float(tolerance * scale)

@@ -23,7 +23,7 @@ def _finite_vector(values, name, *, size=None):
     array = np.asarray(values)
     if array.ndim != 1 or array.dtype.kind not in "iuf" or not array.size:
         raise ValueError(f"{name} must be a nonempty real vector")
-    array = np.array(array, dtype=float, copy=True)
+    array = np.array(array, dtype=(float if array.dtype.kind == "f" else array.dtype), copy=True)
     if not np.isfinite(array).all() or (size is not None and array.size != size):
         raise ValueError(f"{name} must contain finite values with the required size")
     return array
@@ -35,14 +35,14 @@ def _positive_normalization(value):
     raw = np.asarray(value)
     if raw.shape != () or raw.dtype.kind not in "iuf":
         raise ValueError("normalization must be a positive finite real scalar")
-    value = float(raw)
+    value = int(raw) if raw.dtype.kind in "iu" else float(raw)
     if not np.isfinite(value) or value <= 0:
         raise ValueError("normalization must be a positive finite real scalar")
     return value
 
 
 def _exact(values):
-    return tuple(Fraction(float(value)) for value in values)
+    return tuple(map(Fraction, values.tolist()))
 
 
 def _represented(value, name):
@@ -55,8 +55,8 @@ def _represented(value, name):
     return result
 
 
-def _immutable(values):
-    array = np.asarray(values, dtype=float)
+def _immutable(values, dtype=float):
+    array = np.asarray(values, dtype=dtype)
     return np.frombuffer(array.tobytes(), dtype=array.dtype).reshape(array.shape)
 
 
@@ -195,7 +195,7 @@ def median_absolute_deviation(values, normalization=1.0):
     Notes
     -----
     Для чётного числа элементов медиана — среднее двух центральных рангов.
-    Внутренние Fraction сохраняют точные значения переданных binary64,
+    Внутренние Fraction сохраняют точные значения целых чисел и binary64,
     включая порядок абсолютных отклонений при не представимом в float64
     центре. Это не оценка приборного шума без дополнительных предпосылок.
     """
@@ -293,7 +293,7 @@ class MADSensitivity:
         raw = np.asarray(cotangent)
         if raw.shape != () or raw.dtype.kind not in "iuf" or not np.isfinite(raw):
             raise ValueError("cotangent must be a finite real scalar")
-        weight = Fraction(float(raw))
+        weight = Fraction(int(raw) if raw.dtype.kind in "iu" else float(raw))
         return _immutable([_represented(weight * value, "MAD VJP") for value in self._gradient])
 
 
@@ -430,6 +430,13 @@ def _hour_positions(values, name, *, size=None):
     return np.frombuffer(array.tobytes(), dtype=array.dtype)
 
 
+def _restore_level(anchor, offset):
+    # Adding the fitted offset before rounding matters for a large integer baseline.
+    if isinstance(anchor, np.integer) and abs(int(anchor)) > 2**53:
+        return float(int(anchor) + Fraction(float(offset)))
+    return anchor + offset
+
+
 def _ar1_correlation(left, right, rho):
     span = max(int(left[-1]), int(right[-1])) - min(int(left[0]), int(right[0]))
     if span > np.iinfo(np.int64).max:
@@ -538,8 +545,10 @@ class AR1ReferenceCalibration:
         if np.all(data == data[0]):
             raise ValueError("A constant series has Q=0 and an improper reference posterior")
         times = _hour_positions(positions, "positions", size=len(data))
-        rho = _finite_vector(rho_grid, "rho_grid")
-        prior = _finite_vector(prior_weights, "prior_weights", size=len(rho))
+        rho = _finite_vector(rho_grid, "rho_grid").astype(float, copy=False)
+        prior = _finite_vector(prior_weights, "prior_weights", size=len(rho)).astype(
+            float, copy=False
+        )
         if np.any(np.abs(rho) >= 1) or len(np.unique(rho)) != len(rho):
             raise ValueError("rho_grid requires distinct values strictly inside (-1,1)")
         if np.any(prior <= 0):
@@ -548,7 +557,13 @@ class AR1ReferenceCalibration:
         locations, offsets, precisions, residual_sums, log_masses = [], [], [], [], []
         factors, white_ones, white_residuals = [], [], []
         with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
-            centered = data - data[0]
+            if data.dtype.kind in "iu":
+                anchor = int(data[0])
+                centered = np.fromiter(
+                    (int(x) - anchor for x in data), dtype=float, count=len(data)
+                )
+            else:
+                centered = data - data[0]
             if not np.isfinite(centered).all():
                 raise FloatingPointError("Reference centering lost its numerical scale")
             for index, correlation in enumerate(rho):
@@ -569,7 +584,7 @@ class AR1ReferenceCalibration:
                     factor, centered - offset, lower=True, check_finite=False
                 )
                 squared = float(residual @ residual)
-                location = float(data[0] + offset)
+                location = _restore_level(data[0], offset)
                 if not np.isfinite([squared, offset, location]).all() or squared <= 0:
                     raise FloatingPointError(
                         "A positive reference residual sum is not representable"
@@ -592,7 +607,6 @@ class AR1ReferenceCalibration:
             if not np.isfinite(variance).all() or np.any(variance <= 0):
                 raise FloatingPointError("Reference variance means are not representable")
         arrays = dict(
-            values=data,
             rho_grid=rho,
             prior_weights=prior,
             posterior_weights=posterior,
@@ -605,6 +619,7 @@ class AR1ReferenceCalibration:
         )
         for name, array in arrays.items():
             object.__setattr__(self, name, _immutable(array))
+        object.__setattr__(self, "values", _immutable(data, data.dtype))
         object.__setattr__(self, "positions", times)
         object.__setattr__(self, "degrees_of_freedom", len(data) - 1)
         object.__setattr__(self, "_cholesky", tuple(factors))
@@ -677,7 +692,7 @@ class AR1ReferenceCalibration:
             for weight, mean, component in zip(self.posterior_weights, means, covariances):
                 difference = mean - relative_mean
                 covariance += weight * (component + np.outer(difference, difference))
-            mean = self.values[0] + relative_mean
+            mean = np.array([_restore_level(self.values[0], delta) for delta in relative_mean])
             if not np.isfinite(mean).all():
                 raise FloatingPointError("Reference mixture mean lost its numerical scale")
             covariance = _reference_covariance(covariance)

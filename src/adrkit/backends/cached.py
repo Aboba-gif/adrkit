@@ -101,4 +101,6 @@ class CachedSolver(BoundedSolver):
                 total_iterations += 1
             states[n + 1] = state
             max_residual = max(max_residual, scaled)
-        return StateTrajectory(states, float(max_residual), total_iterations)
+        return StateTrajectory(
+            states, float(max_residual), total_iterations, self._trajectory_owner
+        )

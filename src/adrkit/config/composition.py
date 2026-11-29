@@ -11,6 +11,8 @@ from adrkit.inverse.misfit import QuadraticMisfit, covariance_metric
 from adrkit.inverse.objectives import compose_maps, make_objective
 from adrkit.inverse.regularization import CoefficientMetric, QuadraticPenalty, build_penalty
 from adrkit.inverse.sensitivity import SensitivityLimits
+from adrkit.maps import map_from_functions
+from adrkit.predictions import SelectedPrediction
 from adrkit.selection import Selection
 from adrkit.sources import P1Basis, sampled_source_map
 from adrkit.spaces import ArraySpace
@@ -88,19 +90,6 @@ def build_source(p):
     )
 
 
-class _Identity:
-    """Внутренний тождественный прогноз с такими же производными."""
-
-    def predict(self, x):
-        return np.array(x, copy=True)
-
-    def jvp(self, at, direction):
-        return np.array(direction, copy=True)
-
-    def vjp(self, at, cotangent):
-        return np.array(cotangent, copy=True)
-
-
 def build_identity(p, domain):
     """Создать тождественное отображение пространства.
 
@@ -116,8 +105,14 @@ def build_identity(p, domain):
     mapping : MapCapabilities
         Независимые копии аргумента и действий JVP/VJP.
     """
-    operation = _Identity()
-    return MapCapabilities(operation, domain, domain, operation, operation)
+    return map_from_functions(
+        domain=domain,
+        codomain=domain,
+        predict=lambda x: x,
+        jvp=lambda at, h: h,
+        vjp=lambda at, z: z,
+        jacobian=lambda at: np.eye(domain.size, dtype=domain.dtype),
+    )
 
 
 class _SelectionMap:
@@ -254,10 +249,16 @@ def _assemble_composition(science, inputs):
     builder, params = selected("source")
     basis, source = builder(params)
     builder, params = selected("surrogate")
-    surrogate = builder(params, source.codomain)
+    prediction = (
+        source
+        if builder is build_identity
+        else compose_maps(source, builder(params, source.codomain))
+    )
     builder, params = selected("observation")
-    observation = builder(params, surrogate.codomain)
-    prediction = compose_maps(source, surrogate, observation)
+    if builder is build_observation:
+        prediction = SelectedPrediction(prediction, params["indices"]).capabilities()
+    elif builder is not build_identity:
+        prediction = compose_maps(prediction, builder(params, prediction.codomain))
     builder, params = selected("regularizer")
     penalty = builder(params, basis, prediction.domain)
     metric = covariance_metric(science["covariance"], layout=prediction.codomain)
