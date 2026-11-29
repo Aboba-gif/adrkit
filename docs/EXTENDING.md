@@ -473,11 +473,11 @@ providers = source_basis_providers(requested_record, basis.to_record())
 При отсутствии собственного `ReactionLaw` используется встроенный закон
 
 ```math
-R(c,x,t)=\gamma(x,t)c_*(x,t)\tanh\!\left(\frac{c}{c_*(x,t)}\right),
+R(c,x,t)=\gamma(x,t)c_{\ast}(x,t)\tanh\!\left(\frac{c}{c_{\ast}(x,t)}\right),
 ```
 
 где $\gamma(x,t)\geq0$ — `reaction_gamma`, коэффициент в единицах 1/T;
-$`c_*(x,t)>0`$ — `reaction_c_star`, масштаб концентрации в C;
+$`c_{\ast}(x,t)>0`$ — `reaction_c_star`, масштаб концентрации в C;
 $\tanh$ — гиперболический тангенс. Эти коэффициенты являются заданными
 полями; функция `derivative` собственного закона задаёт производную
 по скалярному аргументу концентрации при фиксированных $x$ и $t$.
@@ -788,9 +788,9 @@ $G\in\mathbb R^{p\times p}$ — симметричная положительн�
 K=L^{-1}JR^{-1},\qquad \Sigma=LL^\top,\qquad G=R^\top R.
 ```
 
-Здесь $`a_*\in\mathbb R^p`$ — переданная точка линеаризации `at`;
+Здесь $`a_{\ast}\in\mathbb R^p`$ — переданная точка линеаризации `at`;
 $f:\mathbb R^p\to\mathbb R^m$ — прогноз `prediction`;
-$`J=Df(a_*)\in\mathbb R^{m\times p}`$ — его якобиан в этой точке;
+$`J=Df(a_{\ast})\in\mathbb R^{m\times p}`$ — его якобиан в этой точке;
 $\Sigma\in\mathbb R^{m\times m}$ — фиксированная симметричная
 положительно определённая ковариация наблюдений;
 $L\in\mathbb R^{m\times m}$ — её нижнетреугольный фактор Холецкого;
