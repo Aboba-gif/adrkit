@@ -5,6 +5,7 @@ from operator import index
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, OptimizeResult, lsq_linear, minimize
+from scipy.sparse import csr_array, vstack
 
 from adrkit.contracts import (
     MapCapabilities,
@@ -123,7 +124,10 @@ def solve_trust_constr(
     Используются аналитический координатный ковектор и аппроксимация
     гессиана BFGS. Аргументы функционала не проецируются и не обрезаются.
     keep_feasible сохраняет неравенства; допустимость равенств на всех
-    промежуточных пробах SciPy не гарантирует.
+    промежуточных пробах SciPy не гарантирует. Успех требует невязки
+    стационарности в пределах gtol. Дополнительно проверяются знаки
+    односторонних множителей и согласованность двусторонних строк с
+    положением точки и текущим параметром барьера SciPy.
     """
     validate_scalar_capabilities(objective, name="trust-constr objective")
     derivative = require_capability(
@@ -175,7 +179,7 @@ def solve_trust_constr(
             objective.domain.array(gradient, name="covector", copy=True).ravel(),
         )
 
-    return minimize(
+    result = minimize(
         function,
         flat,
         method="trust-constr",
@@ -185,6 +189,103 @@ def solve_trust_constr(
         options=dict(options or {}),
         **({} if callback is None else {"callback": callback}),
     )
+    restrictions = (*constraints, checked_bounds) if checked_bounds is not None else constraints
+    if result.success and not _active_duals_certified(
+        result, restrictions, (options or {}).get("gtol", 1e-8), (options or {}).get("xtol", 1e-8)
+    ):
+        result.success = False
+        result.status = -1
+        result.message = "The multipliers do not certify KKT stationarity and inequality signs"
+    return result
+
+
+def _active_duals_certified(result, restrictions, tolerance, xtol):
+    """Проверить двойственную допустимость в единицах градиента исходной задачи."""
+    if not np.isfinite(result.optimality) or result.optimality > tolerance:
+        return False
+    limits = []
+    for restriction, values, dual in zip(restrictions, result.constr, result.v, strict=True):
+        if not np.isfinite(dual).all():
+            return False
+        lb, ub = restriction.lb, restriction.ub
+        equality = lb == ub
+        has_lower, has_upper = np.isfinite(lb), np.isfinite(ub)
+        both = has_lower & has_upper & ~equality
+        lower, upper = has_lower & ~has_upper, has_upper & ~has_lower
+        if both.any():
+            # Для интервала v = v_upper-v_lower. При v > 0 произведение
+            # v*(ub-c) ограничивает снизу вклад верхней грани в дополняемость.
+            # Проверяем дальнюю грань при превышении текущего барьера или
+            # численной близости к противоположному концу относительно ширины.
+            barrier = result.barrier_parameter
+            with np.errstate(over="ignore", invalid="ignore"):
+                dl, du = values[both] - lb[both], ub[both] - values[both]
+                lower[both] = (dl < du) & ((dl <= xtol * du) | (dual[both] * du > barrier))
+                upper[both] = (du < dl) & ((du <= xtol * dl) | (-dual[both] * dl > barrier))
+        active = equality | (values == lb) | (values == ub)
+        limits.append((lower, upper, active))
+    if not any(np.any(v[lo] > 0) or np.any(v[up] < 0) for v, (lo, up, _) in zip(result.v, limits)):
+        return True
+
+    # Для нижней грани v <= 0, для верхней v >= 0. Сравнивать v с gtol
+    # непосредственно нельзя: замена A на s*A меняет v на v/s.
+    corrected = [v.copy() for v in result.v]
+    for v, (lower, upper, _) in zip(corrected, limits):
+        v[lower] = np.minimum(v[lower], 0.0)
+        v[upper] = np.maximum(v[upper], 0.0)
+
+    def lagrangian_gradient():
+        gradient = result.grad.copy()
+        for restriction, v in zip(restrictions, corrected):
+            gradient += v if isinstance(restriction, Bounds) else restriction.A.T @ v
+        return gradient
+
+    gradient = lagrangian_gradient()
+    if np.linalg.norm(gradient, np.inf) > tolerance:
+        # У одних покомпонентных границ независимые нормали. При линейных
+        # ограничениях сертификат может быть неединственным, в том числе
+        # при равенстве и дублирующем его активном неравенстве.
+        indices = [np.flatnonzero(active) for _, _, active in limits]
+        if all(isinstance(r, Bounds) for r in restrictions) or sum(map(len, indices)) <= 1:
+            return False
+        blocks, lower_bounds, upper_bounds = [], [], []
+        groups = []
+        target = -gradient
+        for restriction, v, (lo, up, _), rows in zip(restrictions, corrected, limits, indices):
+            if not rows.size:
+                continue
+            if isinstance(restriction, Bounds):
+                block = csr_array(
+                    (np.ones(rows.size), (np.arange(rows.size), rows)),
+                    shape=(rows.size, gradient.size),
+                )
+            else:
+                block = csr_array(restriction.A[rows], dtype=float, copy=True)
+            target += block.T @ v[rows]
+            scale = abs(block).max(axis=1).toarray().ravel()
+            scale[scale == 0] = 1.0
+            block.data /= np.repeat(scale, np.diff(block.indptr))
+            blocks.append(block)
+            groups.append((v, rows, scale))
+            lower_bounds.append(np.where(up[rows], 0.0, -np.inf))
+            upper_bounds.append(np.where(lo[rows], 0.0, np.inf))
+        fit = lsq_linear(
+            vstack(blocks).T,
+            target,
+            bounds=(np.concatenate(lower_bounds), np.concatenate(upper_bounds)),
+            lsq_solver="lsmr",
+            tol=min(1e-12, tolerance),
+        )
+        offset = 0
+        for v, rows, scale in groups:
+            v[rows] = fit.x[offset : offset + rows.size] / scale
+            offset += rows.size
+        gradient = lagrangian_gradient()
+    optimality = np.linalg.norm(gradient, np.inf)
+    if not np.isfinite(optimality) or optimality > tolerance:
+        return False
+    result.v, result.lagrangian_grad, result.optimality = corrected, gradient, optimality
+    return True
 
 
 def _squared_norm_roundoff(values, value):

@@ -1,7 +1,6 @@
 """Линейные пространственные и временные наблюдения сеточного состояния."""
 
-import numpy as np
-
+from adrkit._numeric import _contains_masked_values, real_array
 from adrkit.spaces import _LinearMap
 
 
@@ -25,6 +24,8 @@ def apply_observation(states, space_weights, time_weights):
         Результаты в порядке приёмника, затем временного функционала;
         единицы определяются весами.
     """
+    if any(_contains_masked_values(a) for a in (states, space_weights, time_weights)):
+        raise ValueError("State and observation weights must not contain masked values")
     spatial_series = states @ space_weights.T
     return (spatial_series.T @ time_weights.T).ravel()
 
@@ -49,6 +50,8 @@ def transpose_observation(vector, space_weights, time_weights):
         Координатный ковектор состояния в евклидовом скалярном
         произведении.
     """
+    if any(_contains_masked_values(a) for a in (vector, space_weights, time_weights)):
+        raise ValueError("Cotangent and observation weights must not contain masked values")
     receivers = vector.reshape(len(space_weights), len(time_weights))
     return time_weights.T @ receivers.T @ space_weights
 
@@ -77,16 +80,18 @@ class GridObservation(_LinearMap):
     """
 
     def __init__(self, space_weights, time_weights, *, domain, codomain):
-        if np.iscomplexobj(space_weights) or np.iscomplexobj(time_weights):
-            raise ValueError("Observation weights must be real")
-        self._space_weights = np.array(space_weights, dtype=domain.dtype, copy=True)
-        self._time_weights = np.array(time_weights, dtype=domain.dtype, copy=True)
+        self._space_weights = real_array(
+            space_weights, name="Spatial observation weights", dtype=domain.dtype, copy=True
+        )
+        self._time_weights = real_array(
+            time_weights, name="Temporal observation weights", dtype=domain.dtype, copy=True
+        )
         s, w = self._space_weights, self._time_weights
         if (
             s.ndim != 2
             or w.ndim != 2
-            or not np.isfinite(s).all()
-            or not np.isfinite(w).all()
+            or not s.size
+            or not w.size
             or domain.shape != (w.shape[1], s.shape[1])
             or codomain.shape != (s.shape[0] * w.shape[0],)
         ):

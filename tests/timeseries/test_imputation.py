@@ -6,6 +6,7 @@ import pytest
 from timeseries.contracts import (
     DataContractError,
     MaskedInputs,
+    NetworkPanel,
     closed,
     conceal,
     result_from_inputs,
@@ -92,6 +93,32 @@ def test_external_imputer_sees_only_concealed_values(csv_case):
         build_imputer(
             {"kind": "visible_mean", "parameters": {"offset": 0, "unused": 1}}, families=families
         )
+
+
+def test_pchip_abstention_does_not_evaluate_unrepresentable_extrapolation(csv_case):
+    specs, panel_spec = csv_case()
+    template = build_data(specs, panel_spec=panel_spec).load().panel
+    values = np.broadcast_to(
+        np.array([np.nan, -1e308, np.nan, 1e308])[:, None, None], template.values.shape
+    )
+    observed = np.isfinite(values)
+    panel = NetworkPanel(
+        template.spec, template.times, values, np.ones_like(observed), observed, ~observed
+    )
+    inputs, _ = conceal(
+        panel,
+        artificial_mask=np.zeros_like(observed),
+        mit_mask=np.zeros_like(observed),
+        protocol_id="PCHIP",
+        population_id="export",
+        population_kind="export",
+    )
+    abstain = build_imputer({"kind": "pchip", "parameters": {"edge_policy": "abstain"}})
+    prediction = abstain.predict(inputs, fitted=abstain.no_fit_state).prediction
+    assert np.isnan(prediction[0]).all() and (prediction[2] == 0).all()
+    extrapolate = build_imputer({"kind": "pchip", "parameters": {"edge_policy": "extrapolate"}})
+    with pytest.raises(FloatingPointError):
+        extrapolate.predict(inputs, fitted=extrapolate.no_fit_state)
 
 
 @pytest.mark.parametrize("kind", ["linear", "pchip"])

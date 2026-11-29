@@ -184,7 +184,10 @@ def composition_schema(*, families):
             "optimizer",
             "sensitivity",
         }
-        fields(science, keys, partial=partial("/science"), where="science")
+        required = keys - {"optimizer", "sensitivity"}
+        if science.get("action") in ("solve", "sensitivity"):
+            required.add("optimizer" if science["action"] == "solve" else "sensitivity")
+        closed_object(science, keys, set() if partial("/science") else required, where="science")
         s = JSONRecord(science).to_dict()
         for role, choices in available.items():
             if role not in s:
@@ -206,16 +209,21 @@ def composition_schema(*, families):
                 s[key] = vector(s[key])
         for key in ("covariance", "coefficient_metric"):
             if key in s:
-                s[key] = matrix(s[key])
+                values = s[key]
+                s[key] = (
+                    matrix(values)
+                    if isinstance(values, list) and values and isinstance(values[0], list)
+                    else vector(values)
+                )
         if "bounds" in s and s["bounds"] is not None:
             if type(s["bounds"]) is not list or not s["bounds"]:
                 raise ConfigError("bounds require null or a list of pairs")
             for pair in s["bounds"]:
                 if type(pair) is not list or len(pair) != 2:
                     raise ConfigError("bounds require pairs")
-                for value in pair:
+                for i, value in enumerate(pair):
                     if value is not None:
-                        number(value)
+                        pair[i] = number(value)
                 if None not in pair and pair[0] > pair[1]:
                     raise ConfigError("inverted bounds")
         if "action" in s and s["action"] not in ("score", "solve", "sensitivity"):

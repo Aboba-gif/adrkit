@@ -104,19 +104,18 @@ class InterpolationImputer:
                 observed = np.flatnonzero(np.isfinite(series))
                 if len(observed) == 0:
                     continue
+                span = (
+                    slice(observed[0], observed[-1] + 1)
+                    if self.edge_policy == "abstain"
+                    else slice(None)
+                )
                 if self.kind == "linear":
-                    filled, _ = fill_linear(series)
+                    filled, _ = fill_linear(series[span])
                 elif len(observed) >= 2:
-                    filled, _ = fill_pchip(series)
+                    filled, _ = fill_pchip(series[span])
                 else:
-                    filled = series.copy()  # Для кубического интерполянта нужны хотя бы два узла.
-                # Копия нужна для записи: pandas может вернуть неизменяемое представление.
-
-                filled = np.array(filled, dtype=float, copy=True)
-                if self.edge_policy == "abstain":
-                    filled[: observed[0]] = np.nan
-                    filled[observed[-1] + 1 :] = np.nan
-                prediction[:, site, channel] = filled
+                    continue  # Для кубического интерполянта нужны хотя бы два узла.
+                prediction[span, site, channel] = filled
         # Численный метод не должен менять видимые наблюдения.
         prediction[inputs.visible] = inputs.values[inputs.visible]
         return result_from_inputs(inputs, prediction)
@@ -833,7 +832,9 @@ class HGBParameters:
         for name in ("covs", "calendar"):
             object.__setattr__(self, name, strings(getattr(self, name), name, nonempty=False))
         columns = self.covs + self.calendar
-        if self.target in columns or _overlapping_hgb_features(self.lags, self.leads, columns):
+        if self.target in columns or _overlapping_hgb_features(
+            self.lags, self.leads if self.use_leads else (), columns
+        ):
             raise DataContractError("hgb feature columns overlap each other, target or lag names")
         if type(self.use_leads) is not bool:
             raise DataContractError("hgb.use_leads must be boolean")

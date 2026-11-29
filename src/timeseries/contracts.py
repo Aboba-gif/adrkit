@@ -191,7 +191,8 @@ class InputSourceSpec(_JSONSpec):
         fmt = closed(value["format"], {"kind", "parameters"}, where="format")
         choice(fmt["kind"], {"csv"}, "format.kind")
         params = closed(fmt["parameters"], {"separator", "encoding"}, where="csv.parameters")
-        if len(text(params["separator"], "separator")) != 1 or params["separator"] in "\r\n\x00":
+        separator = params["separator"]
+        if type(separator) is not str or len(separator) != 1 or separator in "\r\n\x00":
             raise DataContractError("separator must be one non-newline character")
         text(params["encoding"], "encoding")
         columns = closed(value["columns"], {"time", "values"}, where="columns")
@@ -383,6 +384,12 @@ def snapshot(value, *, dtype, shape, name):
     if array.shape != shape:
         raise DataContractError(f"{name}: expected shape {shape}, got {array.shape}")
     if dtype is float:
+        if array.dtype.kind in "iu" and array.dtype.itemsize >= 8:
+            large = ((array > 2**53) | (array < -(2**53))).filled(False)
+            if any(int(v) != int(float(v)) for v in array.data[large]):
+                raise DataContractError(
+                    f"{name}: integer value cannot be stored exactly in float64"
+                )
         array = array.astype(float, copy=False).filled(np.nan)
     else:
         if np.ma.is_masked(array):
@@ -683,6 +690,9 @@ class EvaluationTruth:
         Идентификаторы протокола и выборки.
     population_kind : {'train', 'calibration', 'selection', 'test', 'export'}
         Назначение выборки.
+    visible_mask : array_like of bool, optional
+        Видимые позиции конкретного повтора. Функция ``conceal`` сохраняет
+        их для проверки привязки прогноза к тому же скрытию.
 
     Notes
     -----
@@ -697,6 +707,7 @@ class EvaluationTruth:
     protocol_id: str
     population_id: str
     population_kind: str
+    visible_mask: np.ndarray | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self):
         shape = _layout(self)
@@ -715,6 +726,11 @@ class EvaluationTruth:
             )
         object.__setattr__(self, "values", values)
         object.__setattr__(self, "target_mask", mask)
+        if self.visible_mask is not None:
+            visible = snapshot(self.visible_mask, dtype=bool, shape=shape, name="visible_mask")
+            if np.any(visible & mask):
+                raise DataContractError("control targets must be hidden from the prediction")
+            object.__setattr__(self, "visible_mask", visible)
 
 
 def conceal(panel, *, artificial_mask, mit_mask, protocol_id, population_id, population_kind):
@@ -767,6 +783,7 @@ def conceal(panel, *, artificial_mask, mit_mask, protocol_id, population_id, pop
         protocol_id,
         population_id,
         population_kind,
+        visible_mask=inputs.visible,
     )
     return inputs, truth
 

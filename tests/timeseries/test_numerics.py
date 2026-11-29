@@ -11,6 +11,77 @@ from timeseries import numerics
 from timeseries.numerics import HGBFiller, KalmanDLM, SoftImpute, fill_linear, fill_pchip
 
 
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_linear_interpolation_spans_extreme_opposite_values(sign):
+    limit = 1e308
+    with np.errstate(over="raise", invalid="raise"):
+        filled, _ = fill_linear(
+            sign * np.array([np.nan, -limit, np.nan, np.nan, np.nan, limit, np.nan])
+        )
+    np.testing.assert_allclose(
+        filled / limit, sign * np.array([-1, -1, -0.5, 0, 0.5, 1, 1]), rtol=2e-16
+    )
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_pchip_opposite_extremes_have_zero_midpoint(sign):
+    observed = sign * np.array([-1e308, np.nan, 1e308])
+    filled, _ = fill_pchip(observed)
+    np.testing.assert_array_equal(filled, [observed[0], 0.0, observed[-1]])
+
+
+@pytest.mark.parametrize("exponent", [1019, -1064])
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_pchip_hermite_segment_and_both_end_slopes_at_extreme_scales(exponent, sign):
+    # At knots x=1,3,5 with ordinates 0,1,3 the PCHIP slopes are
+    # 1/4, 2/3 and 5/4. Evaluate their Hermite cubics at integer x=0..6.
+    ordinates = np.array([np.nan, 0, np.nan, 1, np.nan, 3, np.nan])
+    exact = np.array([-1 / 16, 0, 19 / 48, 1, 89 / 48, 3, 69 / 16])
+    filled, _ = fill_pchip(np.ldexp(sign * ordinates, exponent))
+    np.testing.assert_array_max_ulp(filled, np.ldexp(sign * exact, exponent), maxulp=8)
+
+
+@pytest.mark.parametrize("level", [0.0, np.finfo(float).max, -np.nextafter(0.0, 1.0)])
+def test_pchip_constant_preserves_level_including_extrapolation(level):
+    filled, _ = fill_pchip([np.nan, level, np.nan, level, np.nan])
+    np.testing.assert_array_equal(filled, np.full(5, level))
+
+
+def test_pchip_rejects_ranges_where_scaling_would_remove_a_knot():
+    with pytest.raises(FloatingPointError, match="scaling"):
+        fill_pchip([1e308, np.nan, 5e-324, -1e308])
+
+
+@pytest.mark.parametrize("interpolate", [fill_linear, fill_pchip])
+def test_interpolation_rejects_two_dimensional_data_even_without_gaps(interpolate):
+    with pytest.raises(ValueError, match="one-dimensional"):
+        interpolate(np.ones((2, 3)))
+
+
+@pytest.mark.parametrize("mode", ["tail", "head", "smooth"])
+def test_kalman_large_variances_have_finite_scale_equivariant_sd(mode):
+    y = np.array([0.0, np.nan, np.nan])
+    if mode == "head":
+        y = y[::-1]
+
+    def solve(scale):
+        params = np.array(
+            [np.log(scale), np.log(scale), np.log(scale), np.arctanh(0.8), np.log(scale)]
+        )
+        m = KalmanDLM(period=24, harmonics=0, theta=params, initial_variance=1.6 * scale)
+        with np.errstate(over="raise", invalid="raise"):
+            return (m.smooth(y) if mode == "smooth" else m.filter_only(y, mode=mode))[1]
+
+    expected = solve(1.0)
+    actual = solve(1e308) / 1e154
+    np.testing.assert_allclose(actual, expected, rtol=4e-14)
+    if mode != "smooth":
+        # Before seeing any observation, variance is P0(1+phi²)+q_level+q_ar+r.
+        assert actual[-1 if mode == "head" else 0] == pytest.approx(
+            np.sqrt(1.6 * (1 + 0.8**2) + 3), rel=4e-14
+        )
+
+
 @pytest.mark.parametrize("previous", [None, np.array([-2.0, -3.0, -4.0, 0.2, -1.0])])
 def test_unsuccessful_fit_keeps_previous_parameters_and_does_not_retry(monkeypatch, previous):
     calls = []

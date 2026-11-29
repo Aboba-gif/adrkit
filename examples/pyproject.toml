@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "adrkit-example-cn"
+version = "1.0.0"
+requires-python = ">=3.12"
+dependencies = ["adrkit>=0.13"]
+
+[project.entry-points."adrkit.time_integrators"]
+cn-diffusion = "custom_time_method:CrankNicolson"
+
+[tool.setuptools]
+py-modules = ["custom_time_method"]

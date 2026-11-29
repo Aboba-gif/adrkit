@@ -11,7 +11,7 @@
 при наличии Git:
 
 ```sh
-python -m pip install "adrkit @ git+https://github.com/Aboba-gif/adrkit.git@v0.13.0"
+python -m pip install "adrkit @ git+https://github.com/Aboba-gif/adrkit.git@v0.13.1"
 ```
 
 Начиная с 0.12.3 дистрибутив называется `adrkit`. Предыдущие версии

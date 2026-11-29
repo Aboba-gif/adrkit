@@ -179,17 +179,18 @@ def _kernel_breakpoints(receiver, source, model, max_lag):
     return np.unique(cuts[(cuts > 0) & (cuts < max_lag)])
 
 
-def _kernel_panels(lower, upper, receiver, source, model, nodes, weights, cuts):
-    """Выдать индексы ячеек, узлы запаздывания и взвешенные значения ядра."""
+def _kernel_panels(lower, upper, origin, receiver, source, model, nodes, weights, cuts):
+    """Integrate K(origin + z) on each local interval, splitting at kernel lag scales."""
     lower = lower.copy()
     for cut in (*cuts, np.inf):
-        selected = (lower < upper) & (lower < cut)
+        local_cut = cut - origin
+        selected = (lower < upper) & (lower < local_cut)
         if selected.any():
-            end = np.minimum(upper[selected], cut)
+            end = np.minimum(upper[selected], local_cut[selected])
             span = (end - lower[selected])[:, None]
-            lags = lower[selected, None] + 0.5 * span * (nodes + 1)
-            kernel = gaussian_kernel(lags, receiver, source, model)
-            yield selected, lags, 0.5 * span * weights * kernel
+            z = lower[selected, None] + 0.5 * span * (nodes + 1)
+            kernel = gaussian_kernel(origin[selected, None] + z, receiver, source, model)
+            yield selected, z, 0.5 * span * weights * kernel
             lower[selected] = end
 
 
@@ -256,12 +257,12 @@ def observation_matrix(times, receivers, source, edges, model, order=24):
     for receiver in np.unique(receivers, axis=0):
         sel = np.all(receivers == receiver, axis=1)
         t = times[sel, None]
-        lower = np.maximum(0, t - edges[1:])
-        upper = t - edges[:-1]
-        cuts = _kernel_breakpoints(receiver, source, model, upper.max())
-        totals = np.zeros_like(upper)
+        origin = np.maximum(0, t - edges[1:])
+        covered = np.clip(t - edges[:-1], 0.0, np.diff(edges))
+        cuts = _kernel_breakpoints(receiver, source, model, (t - edges[0]).max())
+        totals = np.zeros_like(covered)
         for active, _, values in _kernel_panels(
-            lower, upper, receiver, source, model, nodes, weights, cuts
+            np.zeros_like(covered), covered, origin, receiver, source, model, nodes, weights, cuts
         ):
             totals[active] += values.sum(axis=1)
         A[sel] = totals

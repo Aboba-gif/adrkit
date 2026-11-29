@@ -199,13 +199,14 @@ def spatial_discretization(method, bounds, spacing, *, coordinate_scale=1.0):
     if parameters or requested_version not in (None, RectangleUpwind.version):
         raise ValueError("rectangle-upwind version 1 accepts no additional parameters")
     intervals = np.diff(bounds.reshape(2, 2), axis=1).ravel() / spacing
+    counts = np.rint(intervals)
     if (
         not np.isfinite(intervals).all()
-        or np.any(intervals < 4)
-        or not np.allclose(intervals, np.rint(intervals), rtol=0, atol=1e-10)
+        or np.any(counts < 4)
+        or not np.allclose(intervals, counts, rtol=0, atol=1e-10)
     ):
         raise ValueError("The spacing must partition both sides into at least four intervals")
     return RectangleUpwind(
         scaled,
-        tuple((np.rint(intervals).astype(int) - 1).tolist()),
+        tuple(int(count) - 1 for count in counts),
     )

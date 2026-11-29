@@ -6,7 +6,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from adrkit.coefficients import ADRUnits
-from adrkit.contracts import MapCapabilities
+from adrkit.contracts import MapCapabilities, require_capability
+from adrkit.maps import _jacobian_matrix
 from adrkit.observations.grid import GridObservation
 from adrkit.selection import Selection
 from adrkit.spaces import ArraySpace
@@ -61,14 +62,11 @@ def grid_observation(space_weights, time_weights, *, state_space, codomain):
         Оператор со строками в порядке приёмника, затем временного
         функционала.
     """
-    s, w = np.asarray(space_weights), np.asarray(time_weights)
-    if s.ndim != 2 or w.ndim != 2 or min(*s.shape, *w.shape) == 0:
-        raise ValueError("Nonempty spatial and temporal matrices required")
     if not isinstance(state_space, ArraySpace):
         raise TypeError("Explicit state ArraySpace required")
     if not isinstance(codomain, ArraySpace):
         raise TypeError("Explicit observation ArraySpace required")
-    return GridObservation(s, w, domain=state_space, codomain=codomain)
+    return GridObservation(space_weights, time_weights, domain=state_space, codomain=codomain)
 
 
 @dataclass(frozen=True)
@@ -406,6 +404,24 @@ class SelectedPrediction:
         self.domain = domain
         self.codomain = self._selection.selected_layout
 
+    def _provider(self, name):
+        if isinstance(self.base, MapCapabilities):
+            return require_capability(
+                getattr(self.base, name), operation=name, consumer="selection"
+            )
+        return self.base
+
+    def capabilities(self):
+        """Предоставить выбор строк с производными, объявленными полным прогнозом."""
+        base = self.base
+        if not isinstance(base, MapCapabilities) and callable(getattr(base, "capabilities", None)):
+            return SelectedPrediction(base.capabilities(), self.rows).capabilities()
+        providers = (
+            self if getattr(base, name, None) is not None else None
+            for name in ("jvp", "vjp", "jacobian")
+        )
+        return MapCapabilities(self, self.domain, self.codomain, *providers)
+
     @property
     def rows(self):
         """Независимая копия выбранных индексов в порядке наблюдений."""
@@ -414,7 +430,7 @@ class SelectedPrediction:
     @property
     def trajectory(self):
         """Показатели последней траектории полного прогноза."""
-        return self.base.trajectory
+        return self._provider("predict").trajectory
 
     def predict(self, point):
         """Вычислить выбранные наблюдения по параметрам.
@@ -431,7 +447,9 @@ class SelectedPrediction:
         """
         point = self.domain.array(point, name="parameter point", copy=True)
         return self.codomain.array(
-            self._selection.take(self.base.predict(point)), name="selected prediction", copy=True
+            self._selection.take(self._provider("predict").predict(point)),
+            name="selected prediction",
+            copy=True,
         )
 
     def vjp(self, point, cotangent):
@@ -450,7 +468,8 @@ class SelectedPrediction:
             Координатный ковектор формы domain.shape.
         """
         point = self.domain.array(point, name="parameter point", copy=True)
-        return self.base.vjp(point, self._selection.scatter(cotangent))
+        result = self._provider("vjp").vjp(point, self._selection.scatter(cotangent))
+        return self.domain.array(result, name="selected VJP output", copy=True)
 
     def jvp(self, point, direction):
         """Применить производную прогноза к направлению параметров.
@@ -471,7 +490,7 @@ class SelectedPrediction:
         point = self.domain.array(point, name="parameter point", copy=True)
         direction = self.domain.array(direction, name="direction", copy=True)
         return self.codomain.array(
-            self._selection.take(self.base.jvp(point, direction)),
+            self._selection.take(self._provider("jvp").jvp(point, direction)),
             name="selected JVP output",
             copy=True,
         )
@@ -490,8 +509,9 @@ class SelectedPrediction:
             Строки следуют наблюдениям, столбцы — параметрам.
         """
         point = self.domain.array(point, name="parameter point", copy=True)
-        return self.base.jacobian(point)[self.rows]
+        matrix = self._provider("jacobian").jacobian(point)
+        return _jacobian_matrix(matrix, self.domain, self.base.codomain)[self.rows]
 
     def invalidate(self):
         """Освободить сохранённую траекторию полного прогноза."""
-        self.base.invalidate()
+        self._provider("predict").invalidate()

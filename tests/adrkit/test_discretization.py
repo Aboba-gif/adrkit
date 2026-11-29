@@ -21,6 +21,56 @@ def medium(initial, *, horizon=1.0):
     )
 
 
+def test_translated_four_interval_rectangle_keeps_its_node_count():
+    for left, right in ((0, 0.4), (0.8, 1.2)):
+        grid = spatial_discretization("rectangle-upwind", (left, right, left, right), 0.1)
+        assert grid.interior_points == (3, 3)
+
+
+@pytest.mark.parametrize("hook", ["operator_at", "transport_generator"])
+def test_implicit_euler_rejects_changed_flux_on_a_native_instance(hook):
+    space = spatial_discretization("rectangle-upwind", (-2, 2, -2, 2), 1).assemble(
+        medium(0), time_steps=1
+    )
+    method = time_integrator(
+        {"method": "backward-euler", "residual_tolerance": 1e-12}, device="cpu"
+    )
+    theta = (0.1, 0, 0, 0)
+    action = method.prepare(space, theta)
+    original = getattr(space, hook)
+    setattr(space, hook, lambda at: 2 * original(at))
+    with pytest.raises(CapabilityError, match="rectangle-upwind"):
+        method.plan(space, [])
+    with pytest.raises(CapabilityError, match="rectangle-upwind"):
+        method.prepare(space, theta)
+    with pytest.raises(CapabilityError, match="rectangle-upwind"):
+        method.solve(action, space.initial_state, [0], beta=0, load=space.load)
+
+
+def test_cached_matrices_from_different_geometry_with_same_shape_are_rejected():
+    grids = [
+        spatial_discretization("rectangle-upwind", (-2 * h, 2 * h, -2 * h, 2 * h), h).assemble(
+            medium(0), time_steps=1
+        )
+        for h in (1, 2)
+    ]
+    theta = (0.1, 0, 0, 0)
+    method = time_integrator(
+        {"method": "strang-affine", "operator_tolerance": 1e-13}, device="cpu"
+    )
+    plan = method.plan(grids[0], [(0.1, 0.1), (0, 0), (0, 0)])
+    for grid in grids:
+        for cached in (
+            grid.transport_derivatives(zero_velocity_signs=(1, 1)),
+            grid.generator_partials(theta, zero_velocity_signs=(1, 1)),
+        ):
+            if grid is grids[0]:
+                method.prepare(grid, theta, dict(cached), plan=plan)
+            else:
+                with pytest.raises(ValueError, match="spatial grid"):
+                    method.prepare(grids[0], theta, dict(cached), plan=plan)
+
+
 def test_dual_cell_transfer_preserves_substance_positivity_constants_and_covectors():
     coarse, fine = [
         spatial_discretization("rectangle-upwind", (-3, 3, -6, 6), h) for h in (1, 0.75)

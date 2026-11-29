@@ -528,16 +528,22 @@ class PositiveAffineAction:
             raise ValueError("degree must be an integer >=2")
         diagonal = operator.diagonal()
         off = operator - sparse.diags(diagonal)
-        row_norm = np.asarray(abs(operator).sum(axis=1)).ravel()
+        # Balance is homogeneous in each row. Scaling first keeps both sums finite.
+        normalized = operator.tocsr(copy=True)
+        scale = abs(normalized).max(axis=1).toarray().ravel()
+        normalized.data /= np.repeat(np.where(scale > 0, scale, 1.0), np.diff(normalized.indptr))
+        row_norm = np.asarray(abs(normalized).sum(axis=1)).ravel()
         count_eps = (operator.getnnz(axis=1) + 1) * np.finfo(float).eps
         row_error = count_eps / (1.0 - count_eps) * row_norm
         if (
             np.any(off.data < 0)
-            or np.any(np.abs(np.asarray(operator.sum(axis=1)).ravel()) > row_error)
+            or np.any(np.abs(np.asarray(normalized.sum(axis=1)).ravel()) > row_error)
             or rate < np.max(-diagonal)
         ):
             raise ValueError("Q must be a row-zero Metzler matrix dominated by rate")
-        transition = (sparse.eye(operator.shape[0], format="csr") + operator / rate).tocsr()
+        scaled = operator.copy()
+        scaled.data /= rate
+        transition = (sparse.eye(operator.shape[0], format="csr") + scaled).tocsr()
         if np.any(transition.data < 0):
             raise ValueError("The supplied rate does not give nonnegative transition entries")
         growth, total, a, b, db, tail = _weights(alpha, step, rate, degree)

@@ -8,7 +8,7 @@ from scipy.linalg import solve_triangular
 
 from adrkit.contracts import MapCapabilities, require_capability
 from adrkit.errors import CapabilityError
-from adrkit.spaces import ArraySpace, matrix_map
+from adrkit.spaces import ArraySpace
 from .misfit import covariance_metric
 from .regularization import CoefficientMetric
 from ._numeric import real_array, real_scalar
@@ -225,9 +225,7 @@ def sensitivity_spectrum(
     prediction.domain.require_compatible(coefficient_metric.domain)
     prediction.codomain.require_compatible(observation_metric.layout)
     point = prediction.domain.array(at, copy=True)
-    threshold_ratio = real_scalar(relative_threshold, name="Relative threshold")
-    if not np.isfinite(threshold_ratio) or threshold_ratio < 0:
-        raise ValueError("Finite nonnegative relative threshold required")
+    threshold_ratio = _threshold_ratio(relative_threshold)
     if isinstance(limits, dict):
         limits = SensitivityLimits(**limits)
     if not isinstance(limits, SensitivityLimits):
@@ -235,6 +233,35 @@ def sensitivity_spectrum(
     m, n = prediction.codomain.size, prediction.domain.size
     if n > limits.max_columns or n > limits.max_jvp_calls or m * n > limits.max_entries:
         raise ValueError("Dense sensitivity exceeds caller limits")
+    root = _coefficient_root(coefficient_metric, n)
+    matrix = np.empty(
+        (m, n), dtype=np.result_type(prediction.domain.dtype, prediction.codomain.dtype)
+    )
+    for j in range(n):
+        direction = np.zeros(prediction.domain.shape, dtype=prediction.domain.dtype)
+        direction.ravel()[j] = 1.0
+        matrix[:, j] = prediction.codomain.array(
+            jvp.jvp(point.copy(), direction), name="JVP output"
+        ).ravel()
+    return _matrix_spectrum(
+        matrix,
+        root,
+        observation_metric,
+        threshold_ratio,
+        point,
+        prediction.domain,
+        prediction.codomain,
+    )
+
+
+def _threshold_ratio(relative_threshold):
+    threshold_ratio = real_scalar(relative_threshold, name="Relative threshold")
+    if not np.isfinite(threshold_ratio) or threshold_ratio < 0:
+        raise ValueError("Finite nonnegative relative threshold required")
+    return threshold_ratio
+
+
+def _coefficient_root(coefficient_metric, n):
     diagonal = getattr(coefficient_metric, "root_diagonal", None)
     if diagonal is None:
         root = real_array(coefficient_metric.root, name="Coefficient whitening root", copy=True)
@@ -246,31 +273,35 @@ def sensitivity_spectrum(
             raise ValueError(
                 "Coefficient whitening requires a finite positive upper-triangular root"
             )
-    else:
-        diagonal = real_array(diagonal, name="Coefficient whitening diagonal", copy=True)
-        if diagonal.shape != (n,) or np.any(diagonal <= 0):
-            raise ValueError("Coefficient whitening requires a finite positive diagonal root")
-    matrix = np.empty(
-        (m, n), dtype=np.result_type(prediction.domain.dtype, prediction.codomain.dtype)
-    )
-    for j in range(n):
-        direction = np.zeros(prediction.domain.shape, dtype=prediction.domain.dtype)
-        direction.ravel()[j] = 1.0
-        matrix[:, j] = prediction.codomain.array(
-            jvp.jvp(point.copy(), direction), name="JVP output"
-        ).ravel()
+        return root
+    diagonal = real_array(diagonal, name="Coefficient whitening diagonal", copy=True)
+    if diagonal.shape != (n,) or np.any(diagonal <= 0):
+        raise ValueError("Coefficient whitening requires a finite positive diagonal root")
+    return diagonal
+
+
+def _matrix_spectrum(matrix, root, observation_metric, threshold_ratio, point, domain, layout):
+    m, n = matrix.shape
     white = real_array(
         observation_metric.whiten_matrix(matrix.copy()), name="Whitened sensitivity"
     )
     if white.shape != (m, n):
         raise ValueError("Observation whitening must preserve sensitivity row and column layout")
-    kernel = (
-        white / diagonal
-        if diagonal is not None
-        else solve_triangular(root.T, white.T, lower=True).T
-    )
+    with np.errstate(over="ignore", invalid="ignore"):
+        kernel = (
+            white / root if root.ndim == 1 else solve_triangular(root.T, white.T, lower=True).T
+        )
+    # Левый обратимый множитель сохраняет ненулевые столбцы, правый — строки.
+    lost_column = np.any(matrix, axis=0) & ~np.any(white, axis=0)
+    lost_row = np.any(white, axis=1) & ~np.any(kernel, axis=1)
+    if not np.isfinite(kernel).all() or lost_column.any() or lost_row.any():
+        raise ValueError("Whitened sensitivity is not representable in float64")
     singular = np.linalg.svd(kernel, compute_uv=False)
-    threshold = float(threshold_ratio * singular[0]) if len(singular) else 0.0
+    if not np.isfinite(singular).all():
+        raise ValueError("Sensitivity singular values are not representable in float64")
+    threshold = threshold_ratio * float(singular[0]) if len(singular) else 0.0
+    if not np.isfinite(threshold):
+        raise ValueError("Sensitivity threshold is not representable in float64")
     rank = int(np.sum(singular > threshold))
     condition = float(singular[0] / singular[rank - 1]) if rank else None
     reason = "zero resolved rank" if rank == 0 else None
@@ -285,8 +316,8 @@ def sensitivity_spectrum(
         condition,
         reason,
         point,
-        prediction.domain,
-        prediction.codomain,
+        domain,
+        layout,
     )
 
 
@@ -321,11 +352,12 @@ def matrix_spectrum(A, Sigma, M, relative_threshold=1e-10):
     layout = ArraySpace(
         (m,), axes=("observation",), coordinates=(tuple(range(m)),), units="unknown"
     )
-    return sensitivity_spectrum(
-        matrix_map(A, domain=domain, codomain=layout),
+    return _matrix_spectrum(
+        A,
+        _coefficient_root(CoefficientMetric(M, domain=domain), n),
+        covariance_metric(Sigma, layout=layout),
+        _threshold_ratio(relative_threshold),
         np.zeros(n),
-        coefficient_metric=CoefficientMetric(M, domain=domain),
-        observation_metric=covariance_metric(Sigma, layout=layout),
-        relative_threshold=relative_threshold,
-        limits=SensitivityLimits(n, m * n, n),
+        domain,
+        layout,
     )

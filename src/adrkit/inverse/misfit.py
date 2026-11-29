@@ -40,7 +40,10 @@ class CovarianceMetric:
         if np.iscomplexobj(covariance):
             raise ValueError("Covariance must be real")
         self._layout = layout
-        self._factor = linalg._spd_factor(covariance, layout.size, "covariance")
+        covariance, self._factor = linalg._spd_matrix_and_factor(
+            covariance, layout.size, "covariance"
+        )
+        self._covariance = covariance.copy()
 
     @property
     def layout(self):
@@ -63,7 +66,7 @@ class CovarianceMetric:
         """
         r = self.layout.array(residual).ravel()
         result = (
-            r / self._factor**2 if self._factor.ndim == 1 else cho_solve((self._factor, True), r)
+            r / self._covariance if self._factor.ndim == 1 else cho_solve((self._factor, True), r)
         )
         return result.reshape(self.layout.shape)
 
@@ -131,9 +134,7 @@ class CovarianceMetric:
     @property
     def covariance(self):
         """Полная ковариация формы (layout.size, layout.size) в независимом массиве."""
-        return (
-            np.diag(self._factor**2) if self._factor.ndim == 1 else self._factor @ self._factor.T
-        )
+        return np.diag(self._covariance) if self._factor.ndim == 1 else self._covariance.copy()
 
 
 def covariance_metric(covariance, *, layout):
@@ -333,7 +334,13 @@ class QuadraticMisfit:
         return self._target.copy()
 
     def _residual(self, x):
-        return self.domain.array(x) - self._target
+        return self.domain.array(x).astype(float, copy=False) - self._target
+
+    def _precision_residual(self, residual):
+        result = real_array(self.metric.apply_precision(residual), name="Precision output")
+        if result.shape != self.domain.shape:
+            raise ValueError("Precision output must have the residual shape")
+        return result
 
     def value(self, x):
         """Вычислить квадратичную невязку.
@@ -349,11 +356,10 @@ class QuadraticMisfit:
             Значение функционала с заданной нормировкой.
         """
         residual = self._residual(x)
-        return (
-            0.5
-            * float(residual.ravel() @ self.metric.apply_precision(residual).ravel())
-            / self.normalization
-        )
+        scale = np.sqrt(self.normalization)
+        left = residual.ravel() / scale
+        right = self._precision_residual(residual).ravel() / scale
+        return float((0.5 * left) @ right)
 
     def cotangent(self, x):
         """Вычислить координатный ковектор невязки.
@@ -368,7 +374,7 @@ class QuadraticMisfit:
         result : ndarray
             Производная формы domain.shape.
         """
-        return self.metric.apply_precision(self._residual(x)) / self.normalization
+        return self._precision_residual(self._residual(x)) / self.normalization
 
     def capabilities(self):
         """Предоставить значение и ковектор как ScalarCapabilities."""
@@ -572,6 +578,9 @@ class SupportWhitening:
         transformed : ndarray, shape (n,)
             Вектор в координатах с единичной ковариацией.
         """
+        values = real_array(values, name="Support values")
+        if values.ndim == 2:
+            return self.whiten_matrix(values)
         return self._whitener @ on_support(values, self._support)
 
     def whiten_matrix(self, matrix):
@@ -587,7 +596,12 @@ class SupportWhitening:
         transformed : ndarray, shape (n, k)
             Столбцы в координатах с единичной ковариацией.
         """
-        return self._whitener @ on_support(matrix, self._support)
+        matrix = real_array(matrix, name="Support matrix")
+        if matrix.ndim != 2 or matrix.shape[0] != self._support.shape[0]:
+            raise ValueError("Support matrix must have one row per observation")
+        for column in matrix.T:
+            on_support(column, self._support)
+        return self._whitener @ matrix
 
     @property
     def support(self):

@@ -27,8 +27,8 @@ def _symmetric_matrix(matrix, size, name):
     return symmetric
 
 
-def _spd_factor(matrix, size, name):
-    """Разложить положительно определённую симметричную часть или диагональ.
+def _spd_matrix_and_factor(matrix, size, name):
+    """Вернуть принятую SPD-матрицу (или диагональ) и её нижний корень.
 
     Для плотной матрицы M с масштабом s=max(abs(M))>0 требуется
     max(abs(M/s - M.T/s)) <= 1e-12. Допустимая асимметрия заменяется
@@ -40,12 +40,16 @@ def _spd_factor(matrix, size, name):
     if matrix.ndim == 1:
         if matrix.shape != (size,) or not np.isfinite(matrix).all() or np.any(matrix <= 0):
             raise ValueError(f"{name} diagonal must be finite and strictly positive")
-        return np.sqrt(matrix)
+        return matrix, np.sqrt(matrix)
     matrix = _symmetric_matrix(matrix, size, name)
     try:
-        return cholesky(matrix, lower=True)
+        return matrix, cholesky(matrix, lower=True)
     except np.linalg.LinAlgError as exc:
         raise ValueError(f"{name} must be positive definite") from exc
+
+
+def _spd_factor(matrix, size, name):
+    return _spd_matrix_and_factor(matrix, size, name)[1]
 
 
 def whiten(A, y, Sigma):

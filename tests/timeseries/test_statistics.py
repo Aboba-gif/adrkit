@@ -15,6 +15,35 @@ from timeseries.statistics import (
 )
 
 
+@pytest.mark.parametrize("dtype,base", [(np.int64, 2**53), (np.uint64, 2**64 - 8)])
+def test_integer_mad_and_derivatives_preserve_ranks(dtype, base):
+    left = np.full(3, base, dtype=dtype)
+    right = np.array([base, base + 1, base + 2], dtype=dtype)
+    assert median_absolute_deviation(right) == 1
+    assert median_absolute_deviation_of_differences(left, right) == 1
+    paired = mad_of_differences_sensitivity(left, right)
+    assert paired.value == paired.directional(left, right) == 1
+    ordinary = mad_sensitivity(right)
+    assert ordinary.value == ordinary.directional(right) == 1
+
+
+@pytest.mark.parametrize("dtype,base", [(np.int64, 2**53), (np.uint64, 2**64 - 5)])
+def test_integer_translation_preserves_ar1_likelihood_and_predictive_covariance(dtype, base):
+    y = np.array([0, 1, 0, 1], dtype=dtype)
+    shifted = np.array([base + int(v) for v in y], dtype=dtype)
+    kwargs = dict(positions=[0, 1, 2, 3], rho_grid=[0.0, 0.75], prior_weights=[1.0, 1.0])
+    fit, moved = (fit_ar1_reference(v, **kwargs) for v in (y, shifted))
+    np.testing.assert_array_equal(moved.values, shifted)
+    assert moved.residual_sum_squares[0] == 1.0
+    np.testing.assert_array_equal(moved.residual_sum_squares, fit.residual_sum_squares)
+    np.testing.assert_array_equal(moved.posterior_weights, fit.posterior_weights)
+    for relation in ("continuation", "replicate"):
+        mean, covariance = moved.predictive_moments([4, 5], relation=relation)
+        relative, expected = fit.predictive_moments([4, 5], relation=relation)
+        np.testing.assert_array_equal(covariance, expected)
+        np.testing.assert_array_equal(mean, [float(base + Fraction(float(v))) for v in relative])
+
+
 @pytest.mark.parametrize(
     "values, expected, gradient",
     [

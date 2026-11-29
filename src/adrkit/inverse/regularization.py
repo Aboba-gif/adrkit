@@ -174,9 +174,9 @@ class CoefficientMetric:
         if np.iscomplexobj(gram):
             raise ValueError("Coefficient metric must be real")
         self._domain = domain
-        gram = real_array(gram, name="M")
-        self._root = linalg._spd_factor(gram, domain.size, "M").T
-        self._gram = gram.copy() if gram.ndim == 1 else self._root.T @ self._root
+        gram, factor = linalg._spd_matrix_and_factor(gram, domain.size, "M")
+        self._root = factor.T
+        self._gram = gram.copy()
 
     @property
     def domain(self):

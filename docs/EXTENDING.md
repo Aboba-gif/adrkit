@@ -53,6 +53,18 @@ cell-centred = "lab_methods:CellCentredMesh"
 При совпадении имён у двух установленных расширений выбор завершается
 ошибкой. [Спецификация точек входа PyPA](https://packaging.python.org/en/latest/specifications/entry-points/)
 
+В каталоге исходного дистрибутива следующий пример устанавливает схему
+отдельным пакетом и выбирает её по имени из [файла настроек](../examples/cn-diffusion.json).
+При нагрузке 1 кг/с в течение половины секунды конечная масса равна 0,5 кг.
+
+```sh
+python -m pip install ./examples
+python examples/custom_time_method.py --config examples/cn-diffusion.json
+```
+
+Здесь поле `time` читает программа примера. Схема `adrkit.composition/1`
+из `configuration.json` задаёт обратную задачу через семейства компонентов.
+
 Пространственная фабрика вызывается как `factory(bounds, spacing, **parameters)`.
 Границы и шаг уже поделены на `coordinate_scale`. Метод сетки
 `assemble(model, *, time_steps)` строит узлы двумерной области. Проверяются
@@ -450,6 +462,12 @@ python -m pip install -e ПУТЬ_К_ПАКЕТУ
 Точки входа используют [стандарт Python Packaging](https://packaging.python.org/en/latest/specifications/entry-points/).
 
 ### Семейство источника в конфигурации
+
+В схеме `adrkit.composition/1` поля `covariance` и `coefficient_metric`
+принимают полную матрицу или вектор её диагональных элементов. Для действия
+`solve` требуется раздел `optimizer`, для `sensitivity` — раздел
+`sensitivity`. Для `score` достаточно параметров функционала и его точки
+оценки. Файлы и замены полей применяются в порядке передачи.
 
 Поле `type` выбирает базис для `source_basis_from_record`. Поле
 `science.source.kind` выбирает семейство, которое строит базис **и**
