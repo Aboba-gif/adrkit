@@ -99,6 +99,22 @@ def test_single_channel_retains_exact_previous_flat_arithmetic():
     assert report["bias"] == float(np.mean(error))
 
 
+@pytest.mark.parametrize("magnitude", [1e-170, 1e160, np.finfo(float).max])
+def test_rmse_of_one_error_is_its_magnitude(magnitude):
+    assert build_metrics().score([magnitude], [0.0])["rmse"] == magnitude
+
+
+def test_one_overflowing_difference_has_representable_average_and_rmse():
+    m = np.finfo(float).max
+    scores = build_metrics().score([-m, 0, 0, 0], [m, 0, 0, 0])
+    assert scores == {"rmse": m, "mae": 0.5 * m, "bias": 0.5 * m}
+
+
+def test_mean_metrics_handle_a_large_sum_of_finite_errors():
+    m = np.finfo(float).max
+    assert build_metrics().score([0, 0], [m, m]) == {"rmse": m, "mae": m, "bias": m}
+
+
 def test_missing_truth_and_abstentions_are_counted_separately():
     pop, result = population(("temperature",))
     values = pop.truth.values.copy()

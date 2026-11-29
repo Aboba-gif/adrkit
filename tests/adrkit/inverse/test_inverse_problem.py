@@ -462,6 +462,35 @@ def test_weighted_nonnegative_projection_matches_unconstrained_analytic_solution
     np.testing.assert_array_equal(reference, np.ones(3))
 
 
+@pytest.mark.parametrize("active_bound", [False, True])
+@pytest.mark.parametrize("second_mass", [1.0, 4.0])
+def test_nearly_dependent_equalities_preserve_primal_and_dual_feasibility(
+    active_bound, second_mass
+):
+    eps = 2.0**-24
+    h = np.array([[1.0, 1.0], [1.0, 1.0 + eps]])
+    expected = np.array([1.0, 2.0])
+    mass = np.array([1.0, second_mass])
+    if active_bound:
+        h = np.column_stack((h, [0.0, -1.0]))
+        expected = np.append(expected, 0.0)
+        mass = np.append(mass, 2.0)
+    target = h @ expected
+    multiplier = (2.0 * second_mass - 1.0) / eps
+    mu = np.array([multiplier - 1.0, -multiplier])
+    expected_lower = mass * expected + h.T @ mu
+    assert np.all(expected_lower >= 0)
+    np.testing.assert_array_equal(expected * expected_lower, 0.0)
+
+    result = project_nonnegative_equalities(np.zeros_like(expected), h, target, mass)
+    np.testing.assert_allclose(result.x, expected, atol=2e-8, rtol=0.0)
+    np.testing.assert_allclose(h @ result.x, target, atol=1e-10, rtol=0.0)
+    assert np.all(result.x >= 0) and np.all(result.lower_multipliers >= 0)
+    gradient = mass * result.x + h.T @ result.equality_multipliers
+    np.testing.assert_allclose(gradient, result.lower_multipliers, atol=1e-10, rtol=0.0)
+    np.testing.assert_allclose(result.x * result.lower_multipliers, 0.0, atol=1e-10, rtol=0.0)
+
+
 def test_nonnegative_projection_resolves_active_bound_without_clipping_equalities():
     result = project_nonnegative_equalities([2.0, 0.0], [[1.0, 1.0]], [1.0], [1.0, 3.0])
     # Unconstrained projection is (1.25,-0.25); clipping would violate H U = 1.

@@ -32,6 +32,9 @@ class CoefficientWhitening(Protocol):
     .. math::
 
         G=R^\mathsf{T}R.
+
+    Диагональная метрика может предоставить копию диагонали корня
+    в атрибуте `root_diagonal` для деления столбцов без сборки матрицы.
     """
 
     domain: ArraySpace
@@ -232,14 +235,24 @@ def sensitivity_spectrum(
     m, n = prediction.codomain.size, prediction.domain.size
     if n > limits.max_columns or n > limits.max_jvp_calls or m * n > limits.max_entries:
         raise ValueError("Dense sensitivity exceeds caller limits")
-    root = real_array(coefficient_metric.root, name="Coefficient whitening root", copy=True)
-    if (
-        root.shape != (n, n)
-        or not np.array_equal(root, np.triu(root))
-        or np.any(np.diag(root) <= 0)
-    ):
-        raise ValueError("Coefficient whitening requires a finite positive upper-triangular root")
-    matrix = np.empty((m, n), dtype=prediction.domain.dtype)
+    diagonal = getattr(coefficient_metric, "root_diagonal", None)
+    if diagonal is None:
+        root = real_array(coefficient_metric.root, name="Coefficient whitening root", copy=True)
+        if (
+            root.shape != (n, n)
+            or not np.array_equal(root, np.triu(root))
+            or np.any(np.diag(root) <= 0)
+        ):
+            raise ValueError(
+                "Coefficient whitening requires a finite positive upper-triangular root"
+            )
+    else:
+        diagonal = real_array(diagonal, name="Coefficient whitening diagonal", copy=True)
+        if diagonal.shape != (n,) or np.any(diagonal <= 0):
+            raise ValueError("Coefficient whitening requires a finite positive diagonal root")
+    matrix = np.empty(
+        (m, n), dtype=np.result_type(prediction.domain.dtype, prediction.codomain.dtype)
+    )
     for j in range(n):
         direction = np.zeros(prediction.domain.shape, dtype=prediction.domain.dtype)
         direction.ravel()[j] = 1.0
@@ -251,7 +264,11 @@ def sensitivity_spectrum(
     )
     if white.shape != (m, n):
         raise ValueError("Observation whitening must preserve sensitivity row and column layout")
-    kernel = solve_triangular(root.T, white.T, lower=True).T
+    kernel = (
+        white / diagonal
+        if diagonal is not None
+        else solve_triangular(root.T, white.T, lower=True).T
+    )
     singular = np.linalg.svd(kernel, compute_uv=False)
     threshold = float(threshold_ratio * singular[0]) if len(singular) else 0.0
     rank = int(np.sum(singular > threshold))

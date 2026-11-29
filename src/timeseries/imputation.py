@@ -8,7 +8,15 @@ import json
 import numpy as np
 import pandas as pd
 
-from .numerics import HGBFiller, KalmanDLM, SoftImpute, _has_masked, fill_linear, fill_pchip
+from .numerics import (
+    HGBFiller,
+    KalmanDLM,
+    SoftImpute,
+    _has_masked,
+    _overlapping_hgb_features,
+    fill_linear,
+    fill_pchip,
+)
 
 
 @dataclass(frozen=True)
@@ -825,8 +833,7 @@ class HGBParameters:
         for name in ("covs", "calendar"):
             object.__setattr__(self, name, strings(getattr(self, name), name, nonempty=False))
         columns = self.covs + self.calendar
-        lag_names = {f"lag{k}" for k in self.lags} | {f"lead{k}" for k in self.leads}
-        if len(set(columns)) != len(columns) or set(columns) & (lag_names | {self.target}):
+        if self.target in columns or _overlapping_hgb_features(self.lags, self.leads, columns):
             raise DataContractError("hgb feature columns overlap each other, target or lag names")
         if type(self.use_leads) is not bool:
             raise DataContractError("hgb.use_leads must be boolean")

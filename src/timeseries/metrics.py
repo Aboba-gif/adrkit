@@ -241,6 +241,27 @@ def _builtin(name, calculate, unit="channel"):
     return MetricFamily(_no_parameters, lambda parameters: Metric(name, calculate, unit))
 
 
+def _mean_error(target, prediction, *, kind):
+    # Halve only if a difference itself overflows. Its contribution to the
+    # average may still be representable.
+    error = prediction - target
+    factor = 1.0
+    if not np.isfinite(error).all():
+        error = 0.5 * prediction - 0.5 * target
+        factor = 2.0
+    if kind == "rmse":
+        scale = np.max(np.abs(error))
+        if scale == 0:
+            return 0.0
+        return (np.sqrt(np.mean((error / scale) ** 2)) * scale) * factor
+    values = np.abs(error) if kind == "mae" else error
+    mean = np.mean(values)
+    if not np.isfinite(mean):
+        scale = np.max(np.abs(values))
+        mean = np.mean(values / scale) * scale
+    return mean * factor
+
+
 def build_metrics(specs=None, *, families=None):
     r"""Создать метрики по спецификациям встроенных и внешних семейств.
 
@@ -291,10 +312,12 @@ def build_metrics(specs=None, *, families=None):
     except (TypeError, ValueError) as exc:
         raise DataContractError("metric specs must be finite JSON") from exc
     registry = {
-        "rmse": _builtin("rmse", lambda y, p: np.sqrt(np.mean((p - y) ** 2))),
-        "mae": _builtin("mae", lambda y, p: np.mean(np.abs(p - y))),
-        "bias": _builtin("bias", lambda y, p: np.mean(p - y)),
-        "mse": _builtin("mse", lambda y, p: np.mean((p - y) ** 2), "channel_squared"),
+        "rmse": _builtin("rmse", lambda y, p: _mean_error(y, p, kind="rmse")),
+        "mae": _builtin("mae", lambda y, p: _mean_error(y, p, kind="mae")),
+        "bias": _builtin("bias", lambda y, p: _mean_error(y, p, kind="bias")),
+        "mse": _builtin(
+            "mse", lambda y, p: _mean_error(y, p, kind="rmse") ** 2, "channel_squared"
+        ),
     }
     if families is not None:
         if (

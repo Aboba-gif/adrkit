@@ -5,6 +5,8 @@ from typing import Callable
 
 import numpy as np
 
+from adrkit._numeric import real_array
+
 
 @dataclass(frozen=True)
 class ADRUnits:
@@ -167,15 +169,12 @@ def is_vector_constant(value):
 
 
 def _owned_values(value, count, components, name):
-    original = np.asarray(value)
-    if original.dtype.kind not in "iuf" or np.iscomplexobj(original):
-        raise ValueError(f"{name} must contain real numeric values, not bool/complex/object")
-    array = np.array(value, dtype=float, copy=True)
+    array = real_array(value, name=name, copy=True)
     shape = (count,) if components == 1 else (count, components)
     constant_shape = () if components == 1 else (components,)
     if array.shape == constant_shape:
         array = np.broadcast_to(array, shape).copy()
-    if array.shape != shape or not np.isfinite(array).all():
+    if array.shape != shape:
         raise ValueError(
             f"{name} must return finite values with shape {shape} or {constant_shape}"
         )

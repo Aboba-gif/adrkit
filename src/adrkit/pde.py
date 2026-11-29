@@ -8,6 +8,7 @@ from typing import TypeVar
 
 import numpy as np
 
+from adrkit._numeric import real_array
 from adrkit.coefficients import ADRUnits, ReactionLaw, ScalarField, VectorField
 from adrkit.errors import CapabilityError
 from adrkit.state_residuals import StateResidual
@@ -173,12 +174,12 @@ class ADRProblem:
         if self.boundary_condition not in ("dirichlet", "neumann"):
             raise CapabilityError("boundary_condition must be 'dirichlet' or 'neumann'")
         initial = self.initial_state
-        if isinstance(initial, (tuple, list, np.ndarray)) and np.ndim(initial) != 0:
-            array = np.asarray(initial)
-            if array.ndim != 1 or array.dtype.kind not in "iuf" or not np.isfinite(array).all():
+        if isinstance(initial, (tuple, list, np.ndarray)):
+            array = real_array(initial, name="initial_state", copy=True)
+            if array.ndim > 1:
                 raise ValueError("initial_state must be a finite real one-dimensional array")
-            initial = np.array(array, dtype=float, copy=True)
-            initial.flags.writeable = False
+            array.flags.writeable = False
+            initial = float(array) if array.ndim == 0 else array
         else:
             unit = None if self.units is None else self.units.concentration
             initial = _coefficient(initial, name="initial_state", expected_unit=unit)

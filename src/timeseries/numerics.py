@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 from scipy import optimize
 from scipy.interpolate import PchipInterpolator
+from scipy.linalg import solve_triangular
 
 
 def _has_masked(value):
@@ -63,6 +64,21 @@ def fill_pchip(y: np.ndarray) -> tuple[np.ndarray, None]:
     out = y.copy()
     out[~obs] = f(x[~obs])
     return out, None
+
+
+def _covariance_root(factors):
+    """Нижний фактор произведения factors @ factors.T через ортогональные преобразования."""
+    return np.linalg.qr(factors.T, mode="r").T
+
+
+def _conditional_factors(state_root, operator, noise_root):
+    """Треугольные блоки совместной ковариации измерения и состояния."""
+    rows = noise_root.shape[0]
+    joint = np.block(
+        [[operator @ state_root, noise_root], [state_root, np.zeros((len(state_root), rows))]]
+    )
+    root = _covariance_root(joint)
+    return root[:rows, :rows], root[rows:, :rows], root[rows:, rows:]
 
 
 @dataclass
@@ -185,30 +201,33 @@ class KalmanDLM:
         n = len(y)
         a = np.zeros(m)
         a[0] = np.nanmean(y)
-        P = np.eye(m) * self.initial_variance
+        root = np.eye(m) * np.sqrt(self.initial_variance)
+        process_root = np.sqrt(Q)
+        noise_root = np.array([[np.sqrt(R)]])
         if store:
             at = np.zeros((n, m))
-            Pt = np.zeros((n, m, m))
+            predicted_roots = np.zeros((n, m, m))
             af = np.zeros((n, m))
-            Pf = np.zeros((n, m, m))
+            filtered_roots = np.zeros((n, m, m))
         ll = 0.0
         for k in range(n):
             # Переход выполняется до обновления по наблюдению, включая первый шаг.
             a = T @ a
-            P = T @ P @ T.T + Q
+            root = _covariance_root(np.hstack((T @ root, process_root)))
             if store:
-                at[k], Pt[k] = a, P
+                at[k], predicted_roots[k] = a, root
             if not np.isnan(y[k]):
                 v = y[k] - Z @ a
-                F = Z @ P @ Z + R
-                Kg = P @ Z / F
-                a = a + Kg * v
-                P = P - np.outer(Kg, Z @ P)
-                ll += -0.5 * (np.log(2 * np.pi * F) + v * v / F)
+                innovation, cross, root = _conditional_factors(root, Z[None, :], noise_root)
+                standardized = v / innovation[0, 0]
+                a = a + cross[:, 0] * standardized
+                ll -= 0.5 * (np.log(2 * np.pi) + standardized**2) + np.log(abs(innovation[0, 0]))
             if store:
-                af[k], Pf[k] = a, P
+                af[k], filtered_roots[k] = a, root
         if store:
-            self._at, self._Pt, self._af, self._Pf = at, Pt, af, Pf
+            self._at, self._predicted_roots = at, predicted_roots
+            self._af, self._filtered_roots = af, filtered_roots
+            self._process_root = process_root
         return ll
 
     def fit(self, y: np.ndarray, x0=None, maxiter: int = 60):
@@ -319,16 +338,19 @@ class KalmanDLM:
         self._filter(y, self.theta)
         T = self.T
         Z = self.Z
-        n, m = self._af.shape
+        n = len(self._af)
         a_s = self._af.copy()
-        P_s = self._Pf.copy()
+        roots = self._filtered_roots.copy()
         for k in range(n - 2, -1, -1):
-            J = self._Pf[k] @ T.T @ np.linalg.pinv(self._Pt[k + 1])
+            predicted, cross, conditional = _conditional_factors(
+                self._filtered_roots[k], T, self._process_root
+            )
+            J = solve_triangular(predicted.T, cross.T).T
             a_s[k] = self._af[k] + J @ (a_s[k + 1] - self._at[k + 1])
-            P_s[k] = self._Pf[k] + J @ (P_s[k + 1] - self._Pt[k + 1]) @ J.T
+            roots[k] = _covariance_root(np.hstack((conditional, J @ roots[k + 1])))
         yhat = a_s @ Z
         R = np.exp(self.theta[-1])
-        sd = np.sqrt(np.einsum("i,kij,j->k", Z, P_s, Z) + R)
+        sd = np.hypot(np.linalg.norm(Z @ roots, axis=1), np.sqrt(R))
         return yhat, sd
 
     def filter_only(self, y: np.ndarray, mode: str = "tail") -> tuple[np.ndarray, np.ndarray]:
@@ -378,7 +400,7 @@ class KalmanDLM:
         self._filter(yy, self.theta)
         yhat = self._at @ self.Z  # Прогноз до обновления по текущему наблюдению.
         R = np.exp(self.theta[-1])
-        sd = np.sqrt(np.einsum("i,kij,j->k", self.Z, self._Pt, self.Z) + R)
+        sd = np.hypot(np.linalg.norm(self.Z @ self._predicted_roots, axis=1), np.sqrt(R))
         if mode == "head":
             yhat, sd = yhat[::-1], sd[::-1]
         return yhat, sd
@@ -500,6 +522,12 @@ class SoftImpute:
         return out, None
 
 
+def _overlapping_hgb_features(lags, leads, columns):
+    """Проверить уникальность имён признаков, включая генерируемые сдвиги."""
+    names = [*(f"lag{k}" for k in lags), *(f"lead{k}" for k in leads), *columns]
+    return len(set(names)) != len(names)
+
+
 @dataclass
 class HGBFiller:
     """Заполнять ряд HistGradientBoostingRegressor по сдвигам и другим столбцам.
@@ -544,12 +572,15 @@ class HGBFiller:
 
     def _features(self, y: np.ndarray, X: pd.DataFrame, use_leads: bool) -> pd.DataFrame:
         """Построить lag/lead целевого ряда и добавить выбранные столбцы X."""
+        columns = self.covs + self.calendar
+        if _overlapping_hgb_features(self.lags, self.leads, columns):
+            raise ValueError("hgb feature columns overlap each other or lag/lead names")
         s = pd.Series(y)
         F = {f"lag{l}": s.shift(l) for l in self.lags}
         if use_leads:
             F.update({f"lead{l}": s.shift(-l) for l in self.leads})
         F = pd.DataFrame(F)
-        for c in self.covs + self.calendar:
+        for c in columns:
             F[c] = X[c].to_numpy()
         return F
 

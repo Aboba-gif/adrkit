@@ -11,12 +11,13 @@
 при наличии Git:
 
 ```sh
-python -m pip install "adrkit @ git+https://github.com/Aboba-gif/adrkit.git@v0.12.3"
+python -m pip install "adrkit @ git+https://github.com/Aboba-gif/adrkit.git@v0.13.0"
 ```
 
 Начиная с 0.12.3 дистрибутив называется `adrkit`. Предыдущие версии
 поставлялись под именем `adrkit-timeseries`. Оба дистрибутива предоставляют
 одни и те же имена для импорта, поэтому для перехода используйте отдельное окружение.
+[Изменения по версиям](CHANGELOG.md)
 
 Из локальной копии исходников в PowerShell:
 
@@ -212,6 +213,7 @@ $\mu$ и ковариацией $\Sigma$ и смещения $b$ функция 
 | [nonlinear_map.py](examples/nonlinear_map.py) | Создать нелинейное отображение с явными производными |
 | [composed_regularization.py](examples/composed_regularization.py) | Составить скалярный функционал из нескольких членов |
 | [custom_inverse_problem.py](examples/custom_inverse_problem.py) | Восстановить параметры двух линейных зависимостей |
+| [custom_time_method.py](examples/custom_time_method.py) | Заменить шаг по времени схемой Кранка–Николсона и проверить внесённую массу |
 | [time_series_pipeline.py](examples/time_series_pipeline.py) | Построить признаки, заполнить пропуски и вычислить метрики |
 | [configuration.py](examples/configuration.py) | Собрать и решить малую задачу из JSON |
 

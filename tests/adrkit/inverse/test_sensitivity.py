@@ -9,6 +9,7 @@ from adrkit.contracts import MapCapabilities
 from adrkit.inverse.misfit import covariance_metric
 from adrkit.inverse.regularization import CoefficientMetric
 from adrkit.inverse.sensitivity import SensitivityLimits, sensitivity_spectrum
+from adrkit.maps import map_from_functions
 from adrkit.spaces import ArraySpace, matrix_map
 
 
@@ -141,6 +142,35 @@ def test_whitened_svd_matches_independent_dense_algebra_and_owned_point(whitener
         np.testing.assert_array_equal(at, changed)
 
 
+@pytest.mark.parametrize(
+    "input_dtype,output_dtype,rank", [(np.float32, np.float64, 2), (np.float64, np.float32, 1)]
+)
+def test_spectrum_preserves_jvp_precision(input_dtype, output_dtype, rank):
+    entries = dict(shape=(2,), axes=("x",), coordinates=((0, 1),), units="1")
+    domain = ArraySpace(**entries, dtype=input_dtype)
+    codomain = ArraySpace(**entries, dtype=output_dtype)
+    matrix = np.array([[1.0, 1.0], [1.0, 1.0 + 1e-8]])
+    prediction = map_from_functions(
+        domain=domain, codomain=codomain, predict=lambda x: matrix @ x, jvp=lambda x, h: matrix @ h
+    )
+    result = sensitivity_spectrum(
+        prediction,
+        [0.0, 0.0],
+        coefficient_metric=CoefficientMetric([1.0, 4.0], domain=domain),
+        observation_metric=covariance_metric([4.0, 1.0], layout=codomain),
+        relative_threshold=1e-10,
+        limits=SensitivityLimits(2, 4, 2),
+    )
+    measured = matrix.astype(output_dtype).astype(np.float64)
+    expected = np.linalg.svd(
+        np.diag([0.5, 1.0]) @ measured @ np.diag([1.0, 0.5]), compute_uv=False
+    )
+    np.testing.assert_allclose(result.singular_values, expected, rtol=1e-7, atol=1e-16)
+    assert result.rank == rank
+    assert result.nullity == 2 - rank
+    assert result.threshold == pytest.approx(1e-10 * expected[0])
+
+
 @pytest.mark.parametrize("change", ["rows", "units", "binding"])
 def test_sensitivity_rejects_misbound_metric_before_jvp(change):
     caps, metric, noise, _, sigma = setup()
@@ -199,6 +229,43 @@ def test_invalid_coefficient_factor_rejected_before_derivatives(root):
             limits=SensitivityLimits(2, 6, 2),
         )
     assert caps.jvp.calls == []
+
+
+@pytest.mark.parametrize("diagonal", [[0.0, 1.0], [1.0], [np.nan, 1.0]])
+def test_invalid_compact_coefficient_root_is_rejected_before_jvp(diagonal):
+    caps, _, noise, _, _ = setup()
+    metric = SimpleNamespace(domain=caps.domain, root_diagonal=diagonal)
+    with pytest.raises(ValueError, match="Coefficient whitening"):
+        sensitivity_spectrum(
+            caps,
+            [0.6, -0.2],
+            coefficient_metric=metric,
+            observation_metric=noise,
+            limits=SensitivityLimits(2, 6, 2),
+        )
+    assert caps.jvp.calls == []
+
+
+def test_sensitivity_applies_inverse_diagonal_root_without_a_dense_factor(monkeypatch):
+    caps, _, noise, _, sigma = setup()
+    metric = CoefficientMetric([4.0, 9.0], domain=caps.domain)
+
+    def forbid_dense_root(instance):
+        pytest.fail("A diagonal coefficient metric must not need an n by n factor")
+
+    monkeypatch.setattr(CoefficientMetric, "root", property(forbid_dense_root))
+    result = sensitivity_spectrum(
+        caps,
+        [0.6, -0.2],
+        coefficient_metric=metric,
+        observation_metric=noise,
+        limits=SensitivityLimits(2, 6, 2),
+    )
+    jacobian = np.array([[1.2, 1.0], [3.0, 0.4], [-0.2, 0.6]])
+    expected = np.linalg.svd(
+        np.linalg.solve(np.linalg.cholesky(sigma), jacobian) / [2.0, 3.0], compute_uv=False
+    )
+    np.testing.assert_allclose(result.singular_values, expected)
 
 
 def test_zero_spectrum_preserves_unresolved_condition():

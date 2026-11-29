@@ -73,11 +73,11 @@ def gradient_mapping(theta, gradient):
 
     .. math::
 
-        g_P(\theta)=\theta-P_+(\theta-g).
+        g_P(\theta)=\theta-P_+(\theta-g)=\min(\theta,g).
 
-    Здесь :math:`g` — переданный gradient.
+    Минимум вычисляется покомпонентно; :math:`g` — переданный gradient.
     """
-    return np.asarray(theta) - np.maximum(0.0, np.asarray(theta) - gradient)
+    return np.minimum(theta, gradient)
 
 
 def box_bounds(bounds, size):
@@ -444,7 +444,9 @@ def project_nonnegative_equalities(
     решения равенств здесь нет. Двойственная минимизируемая функция равна
     ``0.5 * sum(mass * U(mu)**2) + mu@target`` и может быть отрицательной.
     Используются полугладкий шаг Ньютона в пространстве M множителей и
-    проверка убывания. При вырожденной активной матрице применяется спуск
+    проверка убывания. На свободной грани уравнения для точки и множителей
+    решаются через исходную матрицу ограничений с учётом весов метрики.
+    Если на грани не получено направления Ньютона, применяется спуск
     по градиенту с глобальной липшицевой оценкой.
 
     Невязка исходных равенств проверяется независимо от критерия оптимизатора.
@@ -475,12 +477,40 @@ def project_nonnegative_equalities(
             raise ValueError(f"{name} must be a positive integer")
 
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        gram = (h / m) @ h.T
+        weighted = h / np.sqrt(m)
         right = h @ r - d
-    if not np.isfinite(gram).all() or not np.isfinite(right).all():
-        raise ValueError("Projection metric and observation scaling overflow the dual Gram matrix")
+    if not np.isfinite(weighted).all() or not np.isfinite(right).all():
+        raise ValueError("Projection metric and observation scaling overflow")
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        gram = weighted @ weighted.T
+    if not np.isfinite(gram).all():
+        raise ValueError("Projection metric and observation scaling overflow")
     lipschitz = float(np.linalg.norm(gram, 2))
     mu = np.linalg.lstsq(gram, right, rcond=None)[0]
+
+    def solve_face(positive, multipliers):
+        # On the free face H_F x_F = d and H_F.T mu = M_F (r_F - x_F).
+        # A square nonsingular H_F fixes the point independently of the metric.
+        free_h = h[:, positive]
+        candidate = np.zeros_like(r)
+        if free_h.shape[0] == free_h.shape[1]:
+            try:
+                candidate[positive] = np.linalg.solve(free_h, d)
+                return candidate, np.linalg.solve(
+                    free_h.T, m[positive] * (r[positive] - candidate[positive])
+                )
+            except np.linalg.LinAlgError:
+                pass
+        # For rectangular or dependent rows, take the minimum-norm weighted
+        # displacement. Retain the current multiplier in the left nullspace.
+        matrix = weighted[:, positive]
+        left, singular, rows = np.linalg.svd(matrix, full_matrices=False)
+        keep = singular > max(matrix.shape) * np.finfo(float).eps * singular.max(initial=0.0)
+        basis, values = left[:, keep], singular[keep]
+        coefficients = (basis.T @ (d - free_h @ r[positive])) / values
+        candidate[positive] = r[positive] + (rows[keep].T @ coefficients) / np.sqrt(m[positive])
+        return candidate, multipliers - basis @ (coefficients / values + basis.T @ multipliers)
 
     def evaluate(multipliers):
         with np.errstate(over="ignore", invalid="ignore"):
@@ -553,13 +583,19 @@ def project_nonnegative_equalities(
         if iteration == maxiter or lipschitz == 0:
             break
         positive = u > 0
-        active_gram = (h[:, positive] / m[positive]) @ h[:, positive].T
-        direction = np.linalg.lstsq(active_gram, -gradient, rcond=None)[0]
+        candidate, face_mu = solve_face(positive, mu)
+        if np.all(candidate >= 0) and np.isfinite(candidate).all() and np.isfinite(face_mu).all():
+            result = certify(candidate, face_mu, iteration + 1)
+            if result is not None:
+                return result
+        free_matrix = weighted[:, positive]
+        direction = face_mu - mu
         descent = float(gradient @ direction)
         if (
             not np.isfinite(descent)
             or descent >= 0
-            or np.linalg.norm(active_gram @ direction + gradient) > 0.5 * np.linalg.norm(gradient)
+            or np.linalg.norm(free_matrix @ (free_matrix.T @ direction) + gradient)
+            > 0.5 * np.linalg.norm(gradient)
         ):
             direction = -gradient / lipschitz
             descent = float(gradient @ direction)
@@ -1104,7 +1140,7 @@ def analyze_nonnegative_map(
     for iteration in range(maxiter + 1):
         matrix, multipliers, gradient = linearize(x, whitened_residual)
         # For x>=0, min(x,g) equals x-P_+(x-g) without subtractive cancellation.
-        optimality = float(np.max(np.abs(np.minimum(x, gradient))))
+        optimality = float(np.max(np.abs(gradient_mapping(x, gradient))))
         if optimality <= tolerance:
             return result(
                 0,
@@ -1340,7 +1376,7 @@ def nonnegative_analysis_linear_operator(
     zeta = real_array(zeta, name="observation multipliers", copy=True)
     gradient = real_array(gradient, name="analysis gradient", copy=True)
     free, active = np.flatnonzero(x > 0), np.flatnonzero(x == 0)
-    projected_residual = float(np.max(np.abs(np.minimum(x, gradient))))
+    projected_residual = float(np.max(np.abs(gradient_mapping(x, gradient))))
     root_residual = float(np.max(np.abs(gradient[free]))) if free.size else 0.0
     if projected_residual > tolerance or root_residual > tolerance:
         raise ValueError("Analysis point fails original projected or free stationarity tolerance")

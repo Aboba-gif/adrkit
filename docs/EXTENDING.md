@@ -7,6 +7,66 @@
 Это интерфейс Python: JSON-композиция строит зарегистрированные семейства
 `Family`, а не произвольный `ADRProblem` из универсального описания PDE.
 
+## Свой метод дискретизации
+
+Для смены метода времени сохраните собранное пространство, начальное поле,
+нагрузки и оператор наблюдения. Передайте фабрику метода в
+`time_integrator`. Следующий вызов использует класс из
+[примера Кранка–Николсона](../examples/custom_time_method.py).
+
+```python
+from adrkit.integrators import time_integrator
+from custom_time_method import CrankNicolson
+
+method = time_integrator({"method": CrankNicolson}, device="cpu")
+plan = method.plan(space, bounds)
+action = method.prepare(space, theta, plan=plan)
+trajectory = method.solve(action, space.initial_state, forcing, beta=0, load=space.load)
+```
+
+В примере `theta = (D, 0, 0, 0)`, а `forcing` содержит среднюю интенсивность
+точечного источника за каждый шаг. Метод проверяет ограничение на шаг для
+сохранения неотрицательности. Для этой линейной задачи пример сравнивает
+интеграл конечного поля с внесённой массой.
+
+Фабрика времени получает `device` и именованные параметры. Её результат
+предоставляет `plan`, `prepare`, `solve` и объявляет выбранный `device`,
+множество `devices` и множество `capabilities`. Готовый объект также можно
+передать первым аргументом в `time_integrator`. Для прямого расчёта достаточно
+возможности `forward`. Если вызывающий код дифференцирует траекторию, он
+перечисляет необходимые действия в `required` при выборе метода.
+
+Для распространения метода в отдельном Python-пакете объявите фабрику в его
+`pyproject.toml`. Здесь `lab_methods` — модуль установленного пакета.
+
+```toml
+[project.entry-points."adrkit.time_integrators"]
+cn-diffusion = "lab_methods:CrankNicolson"
+
+[project.entry-points."adrkit.spatial_discretizations"]
+cell-centred = "lab_methods:CellCentredMesh"
+```
+
+Теперь в тех же функциях можно передать имя из JSON. Например,
+`{"method":"cn-diffusion","version":1}` выбирает метод времени,
+а `{"method":"cell-centred","parameters":{"axis":0}}` передаёт пространственной
+фабрике параметр `axis`. Встроенные имена зарезервированы библиотекой.
+Для других имён загружается только выбранная точка входа; два поставщика
+одного имени вызывают ошибку. [Спецификация точек входа PyPA](https://packaging.python.org/en/latest/specifications/entry-points/)
+
+Пространственная фабрика вызывается как `factory(bounds, spacing, **parameters)`.
+Границы и шаг уже поделены на `coordinate_scale`. Метод сетки
+`assemble(model, *, time_steps)` строит узлы двумерной области. Проверяются
+координаты, размер поля, положительные квадратурные веса, единицы, граничное
+условие и шаг времени. Для точечного источника требуется неотрицательная узловая нагрузка с
+единичным квадратурным интегралом. Для схемы Стрэнга пространство задаёт
+`transport_generator(theta)` и верхнюю оценку `uniformization_rate(bounds)`.
+Для совместных производных требуются также `generator_partials`, а для
+совместного действия гессиана — аффинность генератора по транспортным
+коэффициентам на выбранной ветви (`affine_transport=True`). Встроенный
+неявный Эйлер использует реализацию пространственного оператора
+`rectangle-upwind`. [Пример внешнего потока между двумя ячейками](../tests/adrkit/test_spatial_extensions.py)
+
 ## Интегрирование во времени
 
 `adrkit.spatial.spatial_discretization("rectangle-upwind", bounds, spacing)`
