@@ -1,6 +1,7 @@
 """Гладкая оптимизация функционалов и нелинейных наименьших квадратов."""
 
 from fractions import Fraction
+from inspect import signature
 from operator import index
 
 import numpy as np
@@ -117,17 +118,20 @@ def solve_trust_constr(
     -------
     result : scipy.optimize.OptimizeResult
         Результат SciPy с плоскими x и grad в порядке C;
-        jac содержит матрицы производных ограничений.
+        jac содержит матрицы производных ограничений. kkt_tolerance —
+        использованный допуск; complementarity — максимум модулей произведений
+        множителей на зазоры. При неверном знаке одностороннего множителя
+        соответствующее произведение считается бесконечным.
 
     Notes
     -----
     Используются аналитический координатный ковектор и аппроксимация
     гессиана BFGS. Аргументы функционала не проецируются и не обрезаются.
     keep_feasible сохраняет неравенства; допустимость равенств на всех
-    промежуточных пробах SciPy не гарантирует. Успех требует невязки
-    стационарности в пределах gtol. Дополнительно проверяются знаки
-    односторонних множителей и согласованность двусторонних строк с
-    положением точки и текущим параметром барьера SciPy.
+    промежуточных пробах SciPy не гарантирует. Проверяется ККТ исходной
+    задачи: невязка стационарности, нарушение ограничений и произведения
+    множителей на зазоры не превышают gtol. Последний допуск выражен в
+    единицах функционала. Параметр барьера не входит в этот критерий.
     """
     validate_scalar_capabilities(objective, name="trust-constr objective")
     derivative = require_capability(
@@ -179,6 +183,43 @@ def solve_trust_constr(
             objective.domain.array(gradient, name="covector", copy=True).ravel(),
         )
 
+    restrictions = (*constraints, checked_bounds) if checked_bounds is not None else constraints
+    settings = dict(options or {})
+    gtol = settings.get("gtol", 1e-8)
+    accepted = boundary_stall = False
+    progress = callback
+    if restrictions:
+        # Внутренний критерий SciPy может сработать в минимуме барьерной
+        # подзадачи. Сохраняем последовательность итераций до ККТ исходной
+        # задачи, штатного лимита, xtol или остановки внешним callback.
+        settings["gtol"] = 0.0
+        settings.setdefault("initial_barrier_parameter", min(0.1, gtol))
+        settings.setdefault("initial_barrier_tolerance", settings["initial_barrier_parameter"])
+        keyword_callback = callback is not None and set(signature(callback).parameters) == {
+            "intermediate_result"
+        }
+
+        def progress(intermediate_result):
+            nonlocal accepted, boundary_stall
+            state = intermediate_result
+            if callback is not None:
+                stop = (
+                    callback(intermediate_result=state)
+                    if keyword_callback
+                    else callback(state.x.copy(), state)
+                )
+                if stop:
+                    return True
+            accepted = _active_duals_certified(state, restrictions, gtol)
+            if not accepted and state.optimality <= gtol and state.constr_violation <= gtol:
+                boundary_stall = any(
+                    np.any(
+                        ((value == r.lb) & (v > 0) | (value == r.ub) & (v < 0)) & (r.lb != r.ub)
+                    )
+                    for r, value, v in zip(restrictions, state.constr, state.v)
+                )
+            return accepted or boundary_stall
+
     result = minimize(
         function,
         flat,
@@ -186,42 +227,60 @@ def solve_trust_constr(
         jac=True,
         bounds=checked_bounds,
         constraints=constraints,
-        options=dict(options or {}),
-        **({} if callback is None else {"callback": callback}),
+        options=settings,
+        callback=progress,
     )
-    restrictions = (*constraints, checked_bounds) if checked_bounds is not None else constraints
-    if result.success and not _active_duals_certified(
-        result, restrictions, (options or {}).get("gtol", 1e-8), (options or {}).get("xtol", 1e-8)
+    if accepted:
+        result.success, result.status = True, 1
+        result.message = "Original-problem KKT conditions satisfy gtol"
+    elif boundary_stall or (
+        result.success and not _active_duals_certified(result, restrictions, gtol)
     ):
-        result.success = False
-        result.status = -1
-        result.message = "The multipliers do not certify KKT stationarity and inequality signs"
+        result.success, result.status = False, -1
+        result.message = (
+            "Original-problem feasibility, KKT stationarity or complementarity exceeds gtol"
+        )
+    result.kkt_tolerance = gtol
+    result.complementarity = max(
+        (
+            np.max(_complementarity(r, c, v), initial=0.0)
+            for r, c, v in zip(restrictions, result.constr, result.v)
+        ),
+        default=0.0,
+    )
     return result
 
 
-def _active_duals_certified(result, restrictions, tolerance, xtol):
+def _complementarity(restriction, values, dual):
+    # SciPy хранит v_upper-v_lower. Минимальные неотрицательные множители
+    # равны положительной и отрицательной частям v, а множитель равенства свободен.
+    with np.errstate(over="ignore", invalid="ignore"):
+        products = np.where(
+            dual > 0,
+            dual * (restriction.ub - values),
+            np.where(dual < 0, -dual * (values - restriction.lb), 0.0),
+        )
+    return np.where(restriction.lb == restriction.ub, 0.0, np.abs(products))
+
+
+def _active_duals_certified(result, restrictions, tolerance):
     """Проверить двойственную допустимость в единицах градиента исходной задачи."""
-    if not np.isfinite(result.optimality) or result.optimality > tolerance:
+    if (
+        not np.isfinite(result.optimality)
+        or result.optimality > tolerance
+        or not np.isfinite(result.constr_violation)
+        or result.constr_violation > tolerance
+    ):
         return False
     limits = []
     for restriction, values, dual in zip(restrictions, result.constr, result.v, strict=True):
-        if not np.isfinite(dual).all():
+        if not np.isfinite(dual).all() or not np.isfinite(values).all():
             return False
         lb, ub = restriction.lb, restriction.ub
         equality = lb == ub
-        has_lower, has_upper = np.isfinite(lb), np.isfinite(ub)
-        both = has_lower & has_upper & ~equality
-        lower, upper = has_lower & ~has_upper, has_upper & ~has_lower
-        if both.any():
-            # Для интервала v = v_upper-v_lower. При v > 0 произведение
-            # v*(ub-c) ограничивает снизу вклад верхней грани в дополняемость.
-            # Проверяем дальнюю грань при превышении текущего барьера или
-            # численной близости к противоположному концу относительно ширины.
-            barrier = result.barrier_parameter
-            with np.errstate(over="ignore", invalid="ignore"):
-                dl, du = values[both] - lb[both], ub[both] - values[both]
-                lower[both] = (dl < du) & ((dl <= xtol * du) | (dual[both] * du > barrier))
-                upper[both] = (du < dl) & ((du <= xtol * dl) | (-dual[both] * dl > barrier))
+        exceeds = _complementarity(restriction, values, dual) > tolerance
+        lower = ~equality & ((values == lb) | np.isposinf(ub) | ((dual > 0) & exceeds))
+        upper = ~equality & ((values == ub) | np.isneginf(lb) | ((dual < 0) & exceeds))
         active = equality | (values == lb) | (values == ub)
         limits.append((lower, upper, active))
     if not any(np.any(v[lo] > 0) or np.any(v[up] < 0) for v, (lo, up, _) in zip(result.v, limits)):

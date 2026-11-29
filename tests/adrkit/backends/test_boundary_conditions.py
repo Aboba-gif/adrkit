@@ -95,6 +95,13 @@ def test_masked_coordinate_and_residual_cannot_change_the_equation(hidden):
         solver.jacobian(masked)
 
 
+@pytest.mark.parametrize("hidden", [4.0, 8.0])
+def test_masked_rectangle_bound_cannot_change_the_nodes_or_quadrature(hidden):
+    bounds = np.ma.array([0, hidden, 0, 4], mask=[False, True, False, False])
+    with pytest.raises(ValueError, match="bounds.*masked"):
+        BoundedSolver(model(), domain=bounds, interior_points=3, time_steps=1)
+
+
 @pytest.mark.parametrize("factory", [BoundedSolver, CachedSolver])
 def test_neumann_constant_state_and_spatial_weights(factory):
     solver = factory(

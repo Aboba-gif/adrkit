@@ -27,6 +27,44 @@ def generator():
 
 
 @pytest.mark.parametrize("backend", ["numpy", "cupy"])
+def test_subnormal_uniformization_rate_preserves_generator_derivatives(request, backend):
+    if backend == "cupy":
+        request.getfixturevalue("cupy")
+    rate = 1e-310
+    q = sparse.csr_matrix(rate * np.array([[-1, 1], [1, -1]]))
+    action = PositiveAffineAction(q, 0.0, step=1.0, rate=rate, degree=3, backend=backend)
+    initial = np.array([1e305, 0.0])
+    zero = np.zeros(2)
+    expected = rate * initial[0] * np.exp(-2 * rate)
+    # For Q(c) = c Q, the amplitude in node two is u0*(1-exp(-2*c*rate))/2.
+    covector = [0, 1]
+    operator = {"c": q}
+    np.testing.assert_allclose(
+        action.to_host(action.jvp(initial, zero, dQ=q)), [-expected, expected], rtol=1e-12, atol=0
+    )
+    batched = action.jvp_many(
+        initial, zero, np.zeros((2, 1)), operator_partials=operator, operator_directions=[[1.0]]
+    )
+    np.testing.assert_allclose(
+        action.to_host(batched)[:, 0], [-expected, expected], rtol=1e-12, atol=0
+    )
+    np.testing.assert_allclose(
+        action.vjp(initial, zero, covector, operator)["operator"]["c"],
+        expected,
+        rtol=1e-12,
+        atol=0,
+    )
+    # The mixed derivative in initial amplitude and c equals rate*exp(-2*rate).
+    # This smaller amplitude also keeps the independent beta derivative representable.
+    path = solve_strang(action, [1.0, 0.0], [[0, 0]])
+    cotangent = [[0, 0], covector]
+    mixed = path.hvp(cotangent, operator, dQ=q, d_initial=[1.0, 0.0])
+    for result in (path.vjp(cotangent, operator)["operator"]["c"], mixed["operator"]["c"]):
+        np.testing.assert_allclose(result, rate, rtol=2e-12, atol=0)
+    np.testing.assert_allclose(action.to_host(mixed["initial"]), [rate, -rate], rtol=2e-12, atol=0)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "cupy"])
 @pytest.mark.parametrize("operation", ["jvp", "jvp_many", "vjp", "trajectory_vjp"])
 def test_public_derivative_rejects_overflow_for_both_backends(request, backend, operation):
     if backend == "cupy":

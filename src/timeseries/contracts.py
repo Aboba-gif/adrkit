@@ -352,6 +352,15 @@ def source_resource_pointers(specs, *, prefix):
     return tuple(f"{prefix}/{i}/path" for i in range(len(specs)))
 
 
+def _as_float64(array, name):
+    """Convert numeric values without silently rounding a visible integer counter."""
+    if array.dtype.kind in "iu" and array.dtype.itemsize >= 8:
+        large = np.ma.filled((array > 2**53) | (array < -(2**53)), False)
+        if any(int(v) != int(float(v)) for v in np.ma.getdata(array)[large]):
+            raise DataContractError(f"{name}: integer value cannot be stored exactly in float64")
+    return array.astype(float, copy=False)
+
+
 def snapshot(value, *, dtype, shape, name):
     """Скопировать массив заданной формы в неизменяемый буфер.
 
@@ -384,13 +393,7 @@ def snapshot(value, *, dtype, shape, name):
     if array.shape != shape:
         raise DataContractError(f"{name}: expected shape {shape}, got {array.shape}")
     if dtype is float:
-        if array.dtype.kind in "iu" and array.dtype.itemsize >= 8:
-            large = ((array > 2**53) | (array < -(2**53))).filled(False)
-            if any(int(v) != int(float(v)) for v in array.data[large]):
-                raise DataContractError(
-                    f"{name}: integer value cannot be stored exactly in float64"
-                )
-        array = array.astype(float, copy=False).filled(np.nan)
+        array = _as_float64(array, name).filled(np.nan)
     else:
         if np.ma.is_masked(array):
             raise DataContractError(f"{name}: masked entries are undefined")

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "adrkit"
-version = "0.13.1"
+version = "0.13.2"
 description = "Численные задачи переноса, обратные задачи и обработка временных рядов"
 readme = "README.md"
 requires-python = ">=3.12"

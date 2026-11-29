@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -328,6 +329,14 @@ def load_sources(specs, *, panel_spec, anchor=None):
                         raise DataContractError(
                             f"{locator}: nonfinite value is not a declared missing token"
                         )
+                    if abs(value) >= 2**53:
+                        exact = Decimal(row[header])
+                        if exact == exact.to_integral_value() and exact != Decimal.from_float(
+                            value
+                        ):
+                            raise DataContractError(
+                                f"{locator}: integer value cannot be stored exactly in float64"
+                            )
                 index = (time_index, site_index[site], channel_index[channel])
                 values[index], present[index] = value, True
                 accepted.append(AcceptedValue(locator, index))

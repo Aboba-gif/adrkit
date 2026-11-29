@@ -5,7 +5,8 @@ import numpy as np
 from numpy.polynomial.legendre import leggauss
 
 from adrkit._numeric import real_array, real_scalar
-from adrkit.backends.whole_space import Transport, _kernel_breakpoints, _kernel_panels
+from adrkit._gaussian import _kernel_breakpoints, _kernel_panels
+from adrkit.backends.whole_space import Transport
 from adrkit.sources import P1Basis
 from adrkit.spaces import matrix_map
 
@@ -116,8 +117,10 @@ def _p1_observation_row(time, knots, durations, width, receiver, source, model, 
 
     def add(active, kernel, age):
         # age is measured back from the youngest visible emission in each cell.
-        right_hat = (covered[active, None] - age) / durations[active, None]
-        row[:-1][active] += np.sum(kernel * (1 - right_hat), axis=1)
+        duration = durations[active, None]
+        left_hat = (duration - covered[active, None] + age) / duration
+        right_hat = (covered[active, None] - age) / duration
+        row[:-1][active] += np.sum(kernel * left_hat, axis=1)
         row[1:][active] += np.sum(kernel * right_hat, axis=1)
 
     if width is None:

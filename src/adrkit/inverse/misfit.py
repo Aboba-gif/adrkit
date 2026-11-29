@@ -5,7 +5,7 @@ from scipy.linalg import cho_solve, norm, solve_triangular, svd
 
 from adrkit.contracts import ScalarCapabilities
 from . import linalg
-from ._numeric import real_array, real_scalar
+from ._numeric import half_inner, real_array, real_scalar, scaled_product_parts
 
 
 def _whitening_matrix(matrix, layout):
@@ -198,8 +198,13 @@ class WorkingPrecision:
             Координатное действие заданной матрицы весов. Форма
             layout.shape сохраняется.
         """
-        r = self.layout.array(residual, copy=True)
-        return self.layout.array(self._action(r), name="precision output", copy=True)
+        r = real_array(residual, name="Precision input", copy=True)
+        if r.shape != self.layout.shape:
+            raise ValueError("Precision input must have the observation shape")
+        result = real_array(self._action(r), name="precision output", copy=True)
+        if result.shape != self.layout.shape:
+            raise ValueError("Precision output must have the observation shape")
+        return result
 
 
 def working_precision(action, *, layout):
@@ -234,7 +239,9 @@ class DiagonalWorkingMetric(WorkingPrecision):
     """
 
     def __init__(self, weights, *, layout):
-        weights = layout.array(weights, copy=True)
+        weights = real_array(weights, name="Working weights", copy=True)
+        if weights.shape != layout.shape:
+            raise ValueError("Working weights must have the observation shape")
         if np.any(weights <= 0):
             raise ValueError("Select active rows before constructing working precision")
         self._weights = weights
@@ -336,11 +343,37 @@ class QuadraticMisfit:
     def _residual(self, x):
         return self.domain.array(x).astype(float, copy=False) - self._target
 
-    def _precision_residual(self, residual):
-        result = real_array(self.metric.apply_precision(residual), name="Precision output")
-        if result.shape != self.domain.shape:
-            raise ValueError("Precision output must have the residual shape")
-        return result
+    def _precision_parts(self, residual):
+        """Вернуть нормированный W r с двоичными порядками до округления."""
+        if type(self.metric) is DiagonalWorkingMetric:
+            return scaled_product_parts(residual, self.metric._weights, divisor=self.normalization)
+        if type(self.metric) is CovarianceMetric and self.metric._covariance.ndim == 1:
+            variance = self.metric._covariance.reshape(residual.shape)
+            mantissa, exponent = scaled_product_parts(residual, divisor=variance)
+            normal_m, normal_e = np.frexp(self.normalization)
+            return mantissa / normal_m, exponent - normal_e
+        # Для внешнего линейного действия W(2**k r) = 2**k W(r).
+        # Сохраняем исходную шкалу, если сдвиг потерял бы малые координаты.
+        _, scale = np.frexp(np.max(np.abs(residual), initial=0.0))
+        scaled = np.ldexp(residual, -scale)
+        if np.any((residual != 0) & (np.abs(scaled) < np.finfo(float).tiny)):
+            scaled, scale = residual, 0
+
+        def action(values):
+            output = real_array(self.metric.apply_precision(values), name="Precision output")
+            if output.shape != self.domain.shape:
+                raise ValueError("Precision output must have the residual shape")
+            return output
+
+        result = action(scaled)
+        if (
+            scale > 0
+            and np.any(residual)
+            and np.max(np.abs(result), initial=0.0) < np.finfo(float).tiny
+        ):
+            result, scale = action(residual), 0
+        mantissa, exponent = scaled_product_parts(result, divisor=self.normalization)
+        return mantissa, exponent + scale
 
     def value(self, x):
         """Вычислить квадратичную невязку.
@@ -356,10 +389,8 @@ class QuadraticMisfit:
             Значение функционала с заданной нормировкой.
         """
         residual = self._residual(x)
-        scale = np.sqrt(self.normalization)
-        left = residual.ravel() / scale
-        right = self._precision_residual(residual).ravel() / scale
-        return float((0.5 * left) @ right)
+        mantissa, exponent = self._precision_parts(residual)
+        return half_inner(residual, mantissa, right_exponent=exponent)
 
     def cotangent(self, x):
         """Вычислить координатный ковектор невязки.
@@ -374,7 +405,7 @@ class QuadraticMisfit:
         result : ndarray
             Производная формы domain.shape.
         """
-        return self._precision_residual(self._residual(x)) / self.normalization
+        return np.ldexp(*self._precision_parts(self._residual(x)))
 
     def capabilities(self):
         """Предоставить значение и ковектор как ScalarCapabilities."""

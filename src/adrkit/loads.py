@@ -22,8 +22,17 @@ def _history_intervals(times, origin, end):
             break
         left = origin + a
         right = end if b >= duration else origin + b
-        if right <= left:
-            raise ValueError("History interval is unresolved on the physical clock")
+        local_right = min(b, duration)
+        # Integral callbacks receive physical timestamps. Both must resolve the
+        # requested portion of the step before its integral is divided by dt.
+        tolerance = np.sqrt(np.finfo(float).eps) * (local_right - a)
+        if (
+            right <= left
+            or max(abs((left - origin) - a), abs((right - origin) - local_right)) > tolerance
+        ):
+            raise ValueError(
+                "History interval is unresolved on the physical clock; use a local time origin"
+            )
         yield k, float(left), float(right)
 
 
@@ -84,6 +93,12 @@ class IntervalAverageLoad:
     Коэффициенты P1 безразмерны. Интегралы истории вычисляются
     при создании; вне интервала P1 применяется нулевое продолжение.
     Начальный компонент нагрузки не задаёт начальную концентрацию.
+    Конец интервала задаёт относительная сетка решателя. Допускается округление
+    последнего физического узла при сложении origin с длительностью, в пределах
+    четверти последнего шага и последней ячейки P1. Для известной истории
+    ошибка представления каждого физического конца должна быть не больше
+    sqrt(eps) длительности запрошенного участка шага (eps для float64).
+    Для более тонкой сетки следует выразить и базис, и историю в локальном времени.
     """
 
     def __init__(
@@ -113,16 +128,19 @@ class IntervalAverageLoad:
         knots = basis.knots
         local_knots = knots - origin
         dt = np.diff(times)
-        horizon_tolerance = min(
-            8 * np.finfo(float).eps * times[-1], dt[-1] / 4, (knots[-1] - knots[-2]) / 4
+        mismatch = abs(times[-1] - local_knots[-1])
+        cell_limit = min(dt[-1], knots[-1] - knots[-2]) / 4
+        same_end = (
+            mismatch <= 8 * np.finfo(float).eps * times[-1] or origin + times[-1] == knots[-1]
         )
-        if local_knots[0] < 0 or abs(times[-1] - local_knots[-1]) > horizon_tolerance:
+        if local_knots[0] < 0 or mismatch > cell_limit or not same_end:
             raise ValueError("state clock must include history and end at the unknown horizon")
+        local_knots[-1] = times[-1]
         if not callable(history_integral):
             raise TypeError("history_integral must be an explicit definite-integral callable")
         matrix = np.zeros((len(times), basis.size))
         local_basis = P1Basis(local_knots, time_unit=basis.time_unit)
-        matrix[1:] = interval_hat_integrals(local_basis, times) / dt[:, None]
+        matrix[1:] = local_basis.averages(times[:-1], times[1:])
         offset = np.zeros(len(times))
         offset[0] = history_initial
         for k, left, right in _history_intervals(times, origin, knots[0]):
@@ -303,7 +321,8 @@ class DisclosedHistory:
         -----
         Пустой интервал в пределах истории имеет нулевой интеграл.
         Точное совпадение имеет приоритет. Иначе требуется единственное
-        совпадение концов с абсолютным допуском 1e-12.
+        совпадение обоих концов с допуском до 1e-12 и до четверти
+        длины каждого интервала.
         Интегралы незарегистрированных подынтервалов не вычисляются.
         """
         left, right = (_history_scalar(value, "history endpoint") for value in (left, right))
@@ -320,7 +339,12 @@ class DisclosedHistory:
         matches = [
             value
             for interval, value in zip(self.intervals, self.integrals)
-            if np.allclose(interval, requested, rtol=0, atol=1e-12)
+            if np.allclose(
+                interval,
+                requested,
+                rtol=0,
+                atol=min(1e-12, (right - left) / 4, (interval[1] - interval[0]) / 4),
+            )
         ]
         if len(matches) > 1:
             raise ValueError("Ambiguous disclosed history interval")

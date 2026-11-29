@@ -9,6 +9,7 @@ from scipy.optimize import LinearConstraint
 
 from adrkit.inverse.functionals import scalar_from_functions
 from adrkit.inverse.misfit import (
+    working_precision,
     QuadraticMisfit,
     SupportWhitening,
     covariance_metric,
@@ -178,3 +179,118 @@ def test_dense_spectrum_uses_given_matrix_without_basis_matvecs(monkeypatch):
     result = matrix_spectrum(matrix, sigma, gram)
     np.testing.assert_allclose(result.singular_values, expected, rtol=1e-14)
     assert result.rank == 2 and result.nullity == 30
+
+
+@pytest.mark.filterwarnings("ignore:delta_grad == 0.0:UserWarning")
+@pytest.mark.parametrize("scale", [None, 1e-6, 1e6])
+@pytest.mark.parametrize("side", [-1.0, 1.0])
+def test_linear_cost_stops_at_original_complementarity(scale, side):
+    start = 1.0
+    slope = side * 0.1 / start
+    objective = scalar_from_functions(
+        domain=space(1), value=lambda x: slope * x[0], cotangent=lambda x: np.array([slope])
+    )
+    lower, upper = (0, np.inf) if side > 0 else (-np.inf, 0)
+    bounds = [(lower, upper)] if scale is None else None
+    constraints = (
+        () if scale is None else LinearConstraint([[scale]], lower, upper, keep_feasible=True)
+    )
+    # Explicitly start at the stationary point of the barrier with mu=.1.
+    result = solve_trust_constr(
+        objective,
+        [side * start],
+        bounds=bounds,
+        constraints=constraints,
+        options={"initial_barrier_parameter": 0.1},
+    )
+    assert result.success, result.message
+    coordinate = result.x[0]
+    action = 1.0 if scale is None else scale
+    dual = result.v[0][0]
+    assert result.nit > 1 and 0 <= slope * coordinate <= 1e-8
+    assert result.kkt_tolerance == 1e-8
+    assert result.complementarity == pytest.approx(abs(dual * action * coordinate), abs=0)
+    assert abs(dual * action * coordinate) <= 1e-8
+    assert abs(slope + dual * action) <= 1e-8
+
+
+@pytest.mark.parametrize("start", [1.0, 10.0])
+def test_no_success_at_barrier_minimum_when_iteration_budget_is_one(start):
+    slope = 0.1 / start
+    cost = scalar_from_functions(
+        domain=space(1), value=lambda x: slope * x[0], cotangent=lambda x: np.array([slope])
+    )
+    result = solve_trust_constr(
+        cost,
+        [start],
+        bounds=[(0.0, None)],
+        options={"initial_barrier_parameter": 0.1, "maxiter": 1},
+    )
+    assert not result.success and result.nit == 1
+    assert result.complementarity == pytest.approx(0.1)
+
+
+def test_zero_penalty_at_opposite_extreme_endpoints():
+    limit = np.finfo(float).max
+    penalty = QuadraticPenalty([-limit], [[1.0]], 0.0)
+    with np.errstate(over="raise", invalid="raise"):
+        assert penalty.value([limit]) == 0.0
+        np.testing.assert_array_equal(penalty.cotangent([limit]), [0.0])
+
+
+@pytest.mark.parametrize("alpha", [0.0, 1e-300])
+def test_scaled_quadratic_penalty_at_extreme_argument(alpha):
+    cost = QuadraticPenalty([0.0], [[1.0]], alpha)
+    assert cost.value([1e155]) == pytest.approx(5e9 if alpha else 0.0, abs=0, rel=3e-15)
+    np.testing.assert_allclose(cost.cotangent([1e155]), [1e-145 if alpha else 0.0], atol=0)
+
+
+def test_negative_diagonal_cannot_be_hidden_by_an_unrelated_large_coordinate():
+    with pytest.raises(ValueError, match="negative diagonal"):
+        QuadraticPenalty([0.0, 0.0], np.diag([1e14, -1.0]), 1.0)
+
+
+@pytest.mark.parametrize(
+    "x,gram,alpha,cost,derivative",
+    [
+        (1e200, 1e200, 1e-300, 5e299, 1e100),
+        (1e-100, 1e-300, 1e300, 5e-201, 1e-100),
+    ],
+)
+def test_penalty_scaling_preserves_the_action_before_applying_alpha(
+    x, gram, alpha, cost, derivative
+):
+    penalty = QuadraticPenalty([0.0], [[gram]], alpha)
+    assert penalty.value([x]) == pytest.approx(cost, rel=2e-15, abs=0)
+    assert penalty.cotangent([x])[0] == pytest.approx(derivative, rel=2e-15, abs=0)
+
+
+@pytest.mark.parametrize(
+    "dtype,x,w,n,expected_value,gradient",
+    [
+        ("float64", 2.0**1000, 2.0**-1050, 2.0**-50, 2.0**999, 1.0),
+        ("float16", 2.0**-16, 2.0**-10, 2.0**-10, 2.0**-33, 2.0**-16),
+        ("float16", 128.0, 1024.0, 1024.0, 8192.0, 128.0),
+    ],
+)
+def test_both_quadratic_outputs_use_final_scale(dtype, x, w, n, expected_value, gradient):
+    layout = space(1, dtype)
+    diagonal = working_quadratic([0.0], [w], layout=layout, normalization=n)
+    external = QuadraticMisfit(
+        [0.0], working_precision(lambda r: r * w, layout=layout), normalization=n
+    )
+    for cost in (diagonal, external):
+        assert cost.value([x]) == expected_value
+        assert cost.cotangent([x])[0] == gradient
+
+
+@pytest.mark.parametrize("dense", [True, False])
+def test_reciprocal_whitening_scales_preserve_all_singular_values(dense):
+    amplitude = 2.0**-576
+    matrix = amplitude * np.array([[4.0, 4.0], [1.0, -1.0]])
+    unit = np.eye(2) if dense else np.ones(2)
+    result = matrix_spectrum(matrix, (2.0**1000) * unit, (2.0**-1000) * unit)
+    np.testing.assert_allclose(
+        result.singular_values / amplitude, np.sqrt([32.0, 2.0]), rtol=2e-15
+    )
+    assert result.rank == 2 and result.condition == pytest.approx(4.0)

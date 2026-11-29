@@ -479,15 +479,10 @@ def test_projected_fit_distinguishes_flat_subproblem_from_identifying_penalty():
     np.testing.assert_allclose(result["coefficients"], [1.0, 0.0], atol=1e-14)
 
 
-def test_projected_subproblem_preserves_admissible_negative_gram_direction():
+def test_projected_subproblem_rejects_a_negative_diagonal_before_fitting():
     gram = np.diag([1.0, -1e-16])
-    matrix = np.diag([1.0, 2e-8])
-    model = SimpleNamespace(predict=lambda x: matrix @ x, vjp=lambda x, z: matrix.T @ z)
-    result = fit(model, [2.0, 1.5e-8], IdentityMetric(), gram, 1.0, matrix, np.zeros(2))
-    assert result["accepted"]
-    np.testing.assert_allclose(result["coefficients"], [1.0, 1.0], rtol=1e-13)
-    with pytest.raises(np.linalg.LinAlgError):
-        fit(model, [1.0, 1.5e-8], IdentityMetric(), gram, 5.0, matrix, np.zeros(2))
+    with pytest.raises(ValueError, match="negative diagonal"):
+        fit(LinearFit(), [1.0, 1.5e-8], IdentityMetric(), gram, 1.0, np.eye(2), np.zeros(2))
 
 
 def test_projected_semidefinite_gram_preserves_unpenalized_coordinate():
@@ -500,19 +495,18 @@ def test_projected_semidefinite_gram_preserves_unpenalized_coordinate():
 
 
 def test_projected_roundoff_negative_penalty_has_finite_norm_without_changing_gram():
-    gram = np.diag([1.0, -np.finfo(float).eps])
+    off_diagonal = -np.nextafter(1.0, np.inf)
+    gram = np.array([[1.0, off_diagonal], [off_diagonal, 1.0]])
+    original = gram.copy()
     penalty = QuadraticPenalty(np.zeros(2), gram, 0.1)
-    np.testing.assert_array_equal(penalty.gram, gram)
-    # Допуск допускает малую отрицательную часть; матрица и функционал
-    # сохраняются, а норма штрафа принимает предельное значение ноль.
-    assert penalty.value([0.0, 1.0]) < 0
-    result = fit(LinearFit(), [0.0, 1.0], IdentityMetric(), gram, 0.1, np.eye(2), np.zeros(2))
+    assert penalty.value([1.0, 1.0]) < 0
+    result = fit(LinearFit(), [1.0, 1.0], IdentityMetric(), gram, 0.1, np.eye(2), np.zeros(2))
     assert result["accepted"] and result["penalty_norm"] == 0.0
     assert all(
         np.isfinite(result[key])
         for key in ("residual_norm", "penalty_norm", "stationarity", "complementarity")
     )
-    np.testing.assert_array_equal(gram, np.diag([1.0, -np.finfo(float).eps]))
+    np.testing.assert_array_equal(penalty.gram, original)
 
 
 def test_nearly_symmetric_indefinite_gram_fails_before_projected_callbacks():

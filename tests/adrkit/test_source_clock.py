@@ -85,3 +85,94 @@ def test_history_smaller_than_one_physical_clock_tick_is_reported():
     times = [0.0, np.spacing(origin) / 4, 1.0]
     with pytest.raises(ValueError, match="unresolved"):
         disclose_history(source, times, origin, end=origin + 1)
+
+
+def test_p1_cell_wider_than_max_float_matches_its_affine_reference():
+    radius = 1e308
+    knots = [-radius, radius]
+    sample = np.array([-1, -0.5, 0, 0.5, 1]) * radius
+    expected = np.column_stack(((1 - sample / radius) / 2, (1 + sample / radius) / 2))
+    basis = P1Basis(knots, time_unit="s")
+    with np.errstate(over="raise", invalid="raise"):
+        np.testing.assert_array_equal(hat_matrix(sample, knots), expected)
+        np.testing.assert_array_equal(basis.values(sample), expected)
+        np.testing.assert_allclose(basis.derivatives([0]) * radius, [[-0.5, 0.5]])
+        np.testing.assert_allclose(basis.integrals(*knots) / radius, [1, 1])
+        mass = np.array([[2.0, 1.0], [1.0, 2.0]]) / 3
+        np.testing.assert_allclose(basis.gram(*knots) / radius, mass)
+        np.testing.assert_allclose(h1_gram(knots, 0) / radius, mass)
+
+
+@pytest.mark.parametrize("origin", [0.0, 1.7e9])
+def test_decimal_horizon_preserves_the_solver_endpoint(origin):
+    load = load_at(origin, 1.1, [0, 0.55, 1.1])
+    np.testing.assert_allclose(load.predict([1, 1])[1:], [1, 1], rtol=0, atol=1e-15)
+    np.testing.assert_allclose(load.predict([0, 1])[1:], [0.25, 0.75])
+
+
+def test_disjoint_interval_cannot_borrow_history_within_absolute_tolerance():
+    history = DisclosedHistory(((0.0, 5e-13),), (1.0,), 0.0, 5e-13)
+    with pytest.raises(ValueError, match="Unregistered"):
+        history.integral(-3e-13, -2e-13)
+
+
+def test_gram_keeps_representable_energy_near_a_wide_cell_endpoint():
+    basis = P1Basis([0, 1e308], time_unit="s")
+    result = basis.gram(0.0, 1e140)
+    # Integral of (t / 1e308)^2 from 0 to 1e140.
+    assert result[1, 1] == pytest.approx(1e-196 / 3, rel=1e-14, abs=0)
+
+
+def test_constant_load_on_three_subnormal_time_ticks():
+    tick = float(np.nextafter(0.0, 1.0))
+    load = load_at(0.0, 3 * tick, [0.0, 3 * tick])
+    np.testing.assert_array_equal(load.averages[1], [0.5, 0.5])
+    assert load.predict([1.0, 1.0])[1] == 1.0
+
+
+def test_basis_means_allow_partial_coverage_and_require_positive_duration():
+    basis = P1Basis([0, 1, 2], time_unit="s")
+    np.testing.assert_allclose(
+        basis.averages([-1, 0, 2], [1, 2, 3]), [[0.25, 0.25, 0], [0.25, 0.5, 0.25], [0, 0, 0]]
+    )
+    with pytest.raises(ValueError, match="positive"):
+        basis.averages(1, 1)
+
+
+@pytest.mark.parametrize("ticks", [2, 4])
+def test_local_mass_diagonal_rounds_only_once(ticks):
+    tick = float(np.nextafter(0.0, 1.0))
+    mass = h1_gram([0.0, ticks * tick], 0.0)
+    np.testing.assert_array_equal(np.diag(mass), [tick, tick])
+
+
+def test_rounded_physical_history_cannot_change_a_constant_source():
+    from types import SimpleNamespace
+
+    epoch = 2.0**30
+    tick = np.spacing(epoch)
+    times = tick * np.array([0.0, 1.4, 3.0, 4.4, 6.0, 8.0])
+    source = SimpleNamespace(value=lambda t: 1.0, integral=lambda a, b: b - a)
+
+    def load(origin, nodes):
+        return IntervalAverageLoad(
+            P1Basis([origin + 6 * tick, origin + 8 * tick], time_unit="s"),
+            nodes,
+            origin=origin,
+            q_reference=1,
+            history_initial=1,
+            history_integral=source.integral,
+            source_unit="kg/s",
+        )
+
+    np.testing.assert_allclose(load(0.0, times).predict([1, 1]), 1.0, rtol=0, atol=1e-15)
+    np.testing.assert_allclose(
+        load(epoch, tick * np.array([0.0, 1.0, 3.0, 4.0, 6.0, 8.0])).predict([1, 1]),
+        1.0,
+        rtol=0,
+        atol=1e-15,
+    )
+    with pytest.raises(ValueError, match="unresolved"):
+        load(epoch, times)
+    with pytest.raises(ValueError, match="unresolved"):
+        disclose_history(source, times, epoch, end=epoch + 6 * tick)

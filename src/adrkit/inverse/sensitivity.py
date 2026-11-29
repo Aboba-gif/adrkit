@@ -282,15 +282,33 @@ def _coefficient_root(coefficient_metric, n):
 
 def _matrix_spectrum(matrix, root, observation_metric, threshold_ratio, point, domain, layout):
     m, n = matrix.shape
-    white = real_array(
-        observation_metric.whiten_matrix(matrix.copy()), name="Whitened sensitivity"
-    )
+    # Вынесенная степень двойки коммутирует с линейным отбеливанием.
+    # Для диагонального правого множителя допустим отдельный порядок на столбец.
+    axis = 0 if root.ndim == 1 else None
+    _, input_exp = np.frexp(np.max(np.abs(matrix), axis=axis))
+    scaled = np.ldexp(matrix.astype(float, copy=False), -input_exp)
+    # При слишком большом разбросе внутри столбца сохраняем его исходную
+    # шкалу вместо округления малых ненулевых координат к нулю.
+    loss = np.any((matrix != 0) & (np.abs(scaled) < np.finfo(float).tiny), axis=axis)
+    if np.any(loss):
+        input_exp = np.where(loss, 0, input_exp)
+        scaled = np.ldexp(matrix.astype(float, copy=False), -input_exp)
+    white = real_array(observation_metric.whiten_matrix(scaled), name="Whitened sensitivity")
     if white.shape != (m, n):
         raise ValueError("Observation whitening must preserve sensitivity row and column layout")
     with np.errstate(over="ignore", invalid="ignore"):
-        kernel = (
-            white / root if root.ndim == 1 else solve_triangular(root.T, white.T, lower=True).T
-        )
+        if root.ndim == 1:
+            root_m, root_e = np.frexp(root)
+            white_m, white_e = np.frexp(white)
+            kernel = np.ldexp(white_m / root_m, white_e + input_exp - root_e)
+        else:
+            _, root_exp = np.frexp(np.max(np.abs(root)))
+            scaled_root = np.ldexp(root, -root_exp)
+            if np.any((root != 0) & (scaled_root == 0)):
+                raise ValueError("Coefficient whitening root lost a nonzero entry")
+            kernel = np.ldexp(
+                solve_triangular(scaled_root.T, white.T, lower=True).T, input_exp - root_exp
+            )
     # Левый обратимый множитель сохраняет ненулевые столбцы, правый — строки.
     lost_column = np.any(matrix, axis=0) & ~np.any(white, axis=0)
     lost_row = np.any(white, axis=1) & ~np.any(kernel, axis=1)

@@ -155,8 +155,8 @@ class BoundedResidual:
         self.interior_points = (self.nx, self.ny)
         self.nt = _integer_count(time_steps, minimum=1, name="time_steps")
         bounds = (-half_width, half_width, -half_width, half_width) if domain is None else domain
-        self.bounds = np.array(bounds, dtype=float, copy=True)
-        if self.bounds.shape != (4,) or not np.isfinite(self.bounds).all():
+        self.bounds = real_array(bounds, name="rectangle bounds", copy=True)
+        if self.bounds.shape != (4,):
             raise ValueError("Finite rectangle bounds are required.")
         xmin, xmax, ymin, ymax = self.bounds
         self.hx = (xmax - xmin) / (self.nx + 1)
@@ -663,13 +663,14 @@ class BoundedResidual:
                 raise ValueError("Cached partials must be sparse matrices on this spatial grid")
             signs = []
             for speed, name in zip(theta[1:3], ("v_x", "v_y")):
-                if np.any(np.sign(speed) * partials[name].diagonal() > 0):
+                diagonal = partials[name].diagonal()
+                if np.any(np.sign(speed) * diagonal > 0):
                     raise ValueError(
                         f"Upwind partial for {name} is from the wrong velocity sector"
                     )
                 # At zero speed either branch is valid. Read its sign at an interior node.
                 center = self.nx + 1
-                signs.append(int(-np.sign(partials[name][center, center])))
+                signs.append(int(-np.sign(diagonal[center])))
             key = (self.nx, self.ny, self.hx, self.hy, self.boundary_condition, *signs)
             cached_key, expected = getattr(self, "_cached_stencil", (None, None))
             if cached_key != key:

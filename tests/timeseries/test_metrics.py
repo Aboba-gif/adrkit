@@ -122,6 +122,51 @@ def test_integer_counter_compared_to_float_or_opposite_signedness():
     assert build_metrics().score(a.astype(float), b) == dict(rmse=1, mae=1, bias=-1)
 
 
+def test_user_max_error_receives_float64_for_exact_uint64_in_both_directions():
+    def max_error(target, prediction):
+        assert target.dtype == prediction.dtype == np.dtype("float64")
+        assert not target.flags.writeable and not prediction.flags.writeable
+        return np.max(np.abs(prediction - target))
+
+    metric = metric_from_function("max_error", max_error, unit="channel")
+    y = np.array([2**53 + 4], dtype=np.uint64)
+    p = np.array([2**53 + 2], dtype=np.uint64)
+    assert metric.score(y, p) == metric.score(p, y) == 2
+
+
+def test_user_metric_rejects_unrepresentable_visible_counter_before_callback():
+    metric = metric_from_function(
+        "max_error", lambda *args: pytest.fail("rounded inputs"), unit="channel"
+    )
+    y = np.array([2**53 + 3], dtype=np.uint64)
+    with pytest.raises(DataContractError, match="target.*exactly in float64"):
+        metric.score(y, [0.0])
+    assert metric.score(np.ma.array(y, mask=True), [0.0]) is None
+
+
+@pytest.mark.parametrize("kind", ["i", "u", "f"])
+def test_signed_mean_preserves_unit_after_cancellation(kind):
+    n = 2**53
+    if kind == "f":
+        target = np.array([0.0, -1.0, n])
+        prediction = np.array([n, 0.0, 0.0])
+    else:
+        dtype = np.int64 if kind == "i" else np.uint64
+        target = np.array([0, n], dtype=dtype)
+        prediction = np.array([n + 1, 0], dtype=dtype)
+    bias = build_metrics([{"kind": "bias", "parameters": {}}])
+    for order in (slice(None), slice(None, None, -1)):
+        assert bias.score(target[order], prediction[order])["bias"] == 1 / len(target)
+
+
+def test_bias_retains_increment_within_a_residual_and_handles_overflowing_sum():
+    bias = build_metrics([{"kind": "bias", "parameters": {}}])
+    assert bias.score([-1.0, 1e16], [1e16, 0.0])["bias"] == 0.5
+    limit = np.finfo(float).max
+    assert bias.score([-limit, limit, 0.0], [limit, limit, 0.0])["bias"] == (limit / 3) * 2
+    assert bias.score([np.uint64(2**63 + 1)], [float(2**63)])["bias"] == -1
+
+
 def test_metrics_reject_other_holdout_even_when_it_hides_all_scored_points():
     pop, result = population()
     smaller = pop.truth.target_mask.copy()
