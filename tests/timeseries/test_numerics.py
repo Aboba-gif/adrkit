@@ -1,8 +1,10 @@
 """Статусы оптимизации, состояния Калмана и параметры численных ядер."""
 
 from types import SimpleNamespace
+from decimal import Decimal, localcontext
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from timeseries import numerics
@@ -94,7 +96,7 @@ def test_likelihood_without_storage_matches_and_preserves_existing_histories():
     y = np.array([2.0, np.nan, -1.0, 4.0, np.nan, 3.0])
     theta = np.array([-1.0, -2.0, -3.0, 0.4, -0.5])
     model = KalmanDLM(period=8, harmonics=1)
-    names = ("_at", "_Pt", "_af", "_Pf")
+    names = ("_at", "_predicted_roots", "_af", "_filtered_roots")
     without_storage = model._filter(y, theta, store=False)
     assert all(not hasattr(model, name) for name in names)
     with_storage = model._filter(y, theta, store=True)
@@ -113,7 +115,7 @@ def test_default_initial_variance_matches_explicit_ten_exactly():
     default = KalmanDLM(period=8, harmonics=1)
     explicit = KalmanDLM(period=8, harmonics=1, initial_variance=10.0)
     assert default._filter(y, theta) == explicit._filter(y, theta)
-    for name in ("_at", "_Pt", "_af", "_Pf"):
+    for name in ("_at", "_predicted_roots", "_af", "_filtered_roots"):
         np.testing.assert_array_equal(getattr(default, name), getattr(explicit, name))
 
 
@@ -125,13 +127,65 @@ def test_selected_initial_variance_changes_first_prediction_covariance(variance)
     # Нулевой коэффициент AR-компоненты устраняет её начальный вклад;
     # дисперсия каждого возмущения процесса здесь равна единице.
     expected = np.diag([variance + 1.0, variance + 1.0, variance + 1.0, 1.0])
-    np.testing.assert_array_equal(model._Pt[0], expected)
+    root = model._predicted_roots[0]
+    np.testing.assert_allclose(root @ root.T, expected, rtol=5e-16, atol=1e-16)
 
 
 @pytest.mark.parametrize("variance", [0.0, -0.5, np.nan, np.inf, True, 1j, "10"])
 def test_invalid_initial_variance_is_rejected_at_construction(variance):
     with pytest.raises(ValueError, match="initial_variance"):
         KalmanDLM(period=8, harmonics=1, initial_variance=variance)
+
+
+def test_two_step_forecast_keeps_posterior_uncertainty_below_prior_roundoff():
+    q = 1e-16
+    theta = np.array([np.log(q), np.log(q), np.log(q), 0.0, np.log(q)])
+    model = KalmanDLM(period=24, harmonics=0, theta=theta)
+    _, sd = model.filter_only(np.array([1.0, np.nan]))
+    posterior_level_variance = 2 * q * (10.0 + q) / (10.0 + 3 * q)
+    np.testing.assert_allclose(
+        sd[1], np.sqrt(posterior_level_variance + 3 * q), rtol=2e-14, atol=0
+    )
+
+
+def test_filter_and_smoother_match_conditioned_joint_covariance_with_tiny_noise():
+    # Независимая проверка через совместную ковариацию девяти значений сигнала.
+    y = np.array([1.0, 2.0, -1.0, 0.5, 0.0, np.nan, -2.0, 0.5, np.nan])
+    theta = np.array([np.log(1e-16)] * 3 + [0.0, np.log(1e-16)])
+    model = KalmanDLM(period=24, harmonics=1, theta=theta)
+    T, Z, Q, R = model._build(theta)
+    _, predicted = model.filter_only(y)
+    _, smoothed = model.smooth(y)
+    with localcontext() as context:
+        context.prec = 80
+        decimal = np.vectorize(Decimal.from_float, otypes=[object])
+        T, Z, Q, R = decimal(T), decimal(Z), decimal(Q), Decimal.from_float(R)
+        state_cov = decimal(np.eye(len(Z)) * model.initial_variance)
+        signal_cov = np.empty((len(y), len(y)), dtype=object)
+        for i in range(len(y)):
+            state_cov = T @ state_cov @ T.T + Q
+            cross = state_cov @ Z
+            for j in range(i, len(y)):
+                signal_cov[i, j] = signal_cov[j, i] = Z @ cross
+                cross = T @ cross
+        expected = []
+        for i, observed in enumerate(np.isfinite(y)):
+            variance = signal_cov[i, i] + R
+            expected.append(float(variance.sqrt()))
+            if observed:
+                column = signal_cov[:, i]
+                signal_cov -= np.outer(column, column) / variance
+        posterior = [float((v + R).sqrt()) for v in signal_cov.diagonal()]
+    np.testing.assert_allclose(predicted, expected, rtol=1e-7, atol=0)
+    np.testing.assert_allclose(smoothed, posterior, rtol=1e-7, atol=0)
+
+
+@pytest.mark.parametrize("covs,calendar", [(["lag1"], []), ([], ["lead2"]), (["x"], ["x"])])
+def test_hgb_kernel_rejects_overlapping_external_features(covs, calendar):
+    model = HGBFiller(lags=[1], leads=[2], covs=covs, calendar=calendar)
+    x = pd.DataFrame({name: [1, 2, 3] for name in covs + calendar})
+    with pytest.raises(ValueError, match="feature columns overlap"):
+        model.fit(np.array([1.0, 0.0, 3.0]), x)
 
 
 def test_masked_kalman_parameters_are_rejected_by_direct_kernel():

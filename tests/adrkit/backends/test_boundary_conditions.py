@@ -370,9 +370,33 @@ def test_initial_field_is_sampled_once_at_physical_origin_and_owned_by_solver():
     np.testing.assert_array_equal(solver.initial_state, expected)
 
 
+@pytest.mark.parametrize("hidden", [0.0, 100.0])
+def test_masked_node_never_contributes_initial_mass(hidden):
+    values = np.ma.array(np.zeros(25), mask=np.zeros(25, dtype=bool))
+    values[12] = hidden
+    values.mask[12] = True
+    data = model(initial_state=values, velocity=(0.0, 0.0))
+    with pytest.raises(ValueError, match="initial_state.*masked"):
+        ADRProblem.from_model(data)
+    with pytest.raises(ValueError, match="initial_state.*masked"):
+        BoundedSolver(data, interior_points=3)
+
+
+def test_initial_field_checks_masks_in_scalar_and_sampled_values():
+    masked = np.ma.array(100.0, mask=True)
+    with pytest.raises(ValueError, match="initial_state.*masked"):
+        ADRProblem.from_model(model(initial_state=masked))
+    with pytest.raises(ValueError, match="initial_state.*masked"):
+        BoundedSolver(model(initial_state=masked), interior_points=3)
+    field = ScalarField(lambda xy, t: np.ma.array(np.ones(len(xy)), mask=xy[:, 0] == 0))
+    problem = ADRProblem.from_model(model(initial_state=field))
+    with pytest.raises(ValueError, match="initial_state.*masked"):
+        problem.make_solver(BoundedSolver, interior_points=3)
+
+
 def test_initial_array_uses_xy_order_and_concentration_units():
     initial = np.arange(25.0)
-    problem = ADRProblem.from_model(model(initial_state=initial))
+    problem = ADRProblem.from_model(model(initial_state=np.ma.array(initial, mask=False)))
     initial[:] = -1.0
     solver = BoundedSolver(problem, interior_points=3, time_steps=1, domain=(0.0, 1.0, 0.0, 1.0))
     np.testing.assert_array_equal(solver.initial_state, np.arange(25.0))

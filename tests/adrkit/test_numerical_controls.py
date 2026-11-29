@@ -581,6 +581,53 @@ def test_nearly_symmetric_projected_penalty_accepts_analytic_stationary_point():
     np.testing.assert_array_equal(result["coefficients"], point)
 
 
+@pytest.mark.parametrize("active_bound", [False, True])
+def test_tikhonov_reports_kkt_at_returned_large_coefficients(active_bound):
+    matrix = np.array([[1.0, -1.0], [0.0, 1e-12]])
+    target = np.array([0.1, 1.0])
+    if active_bound:
+        matrix = np.pad(matrix, ((0, 1), (0, 1)))
+        matrix[-1, -1] = 1.0
+        target = np.append(target, -1.0)
+    n = target.size
+    alpha = 1e-48
+    result = tikhonov.solve_positive_tikhonov(
+        matrix, target, np.ones(n), np.ones(n), alpha, np.zeros(n)
+    )
+    # The augmented columns have unit norm in float64. At free coordinates
+    # the projected gradient equals the gradient of the original objective.
+    gradient = matrix.T @ (matrix @ result.theta - target) + alpha * result.theta
+    assert np.all(result.theta[:2] > 1e11)
+    if active_bound:
+        assert result.theta[-1] == 0 and gradient[-1] > 0
+    expected = np.linalg.norm(gradient[:2], np.inf) / max(
+        1.0, np.linalg.norm(matrix.T @ target, np.inf)
+    )
+    assert expected > 1e-7
+    assert result.kkt_relative == pytest.approx(expected, rel=1e-12, abs=0.0)
+    assert not result.success
+
+
+def test_tikhonov_checks_scaled_gradient_of_the_returned_physical_point():
+    matrix = np.array([[np.pi, -3.0], [0.0, 3e-12]])
+    target = np.array([0.1, 1.0])
+    sigma, mass = np.array([4.0, 9.0]), np.array([3.0, 0.8])
+    center = np.array([5.0, 3.0])
+    alpha = 1e-48
+    result = tikhonov.solve_positive_tikhonov(matrix, target, sigma, mass, alpha, center)
+    scales = 1 / np.sqrt(np.sum(matrix**2 / sigma[:, None], axis=0) + alpha * mass)
+    gradient = scales * (
+        matrix.T @ ((matrix @ result.theta - target) / sigma)
+        + alpha * mass * (result.theta - center)
+    )
+    rhs = scales * (matrix.T @ (target / sigma) + alpha * mass * center)
+    assert np.all(result.theta > 1e10)
+    expected = np.linalg.norm(gradient, np.inf) / max(1.0, np.linalg.norm(rhs, np.inf))
+    assert expected > 1e-7
+    assert result.kkt_relative == pytest.approx(expected, rel=1e-12, abs=0.0)
+    assert not result.success
+
+
 def test_tikhonov_feasibility_tolerance_changes_acceptance(monkeypatch):
     # Заданная неточность решателя делает различие проверяемым: дефект допустимости равен 1e-9, а
     # независимый допуск KKT задан менее строгим.

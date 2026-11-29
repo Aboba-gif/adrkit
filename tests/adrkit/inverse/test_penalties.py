@@ -15,6 +15,32 @@ def space():
     return ArraySpace((3,), axes=("coefficient",), coordinates=((0.0, 0.5, 2.0),), units="kg/s")
 
 
+def test_diagonal_coefficient_metric_actions_avoid_dense_storage(monkeypatch):
+    domain = ArraySpace(
+        (16, 32), axes=("x", "y"), coordinates=(tuple(range(16)), tuple(range(32))), units="1"
+    )
+    weights = np.linspace(0.2, 3.0, domain.size)
+    point = np.arange(domain.size, dtype=float).reshape(domain.shape)
+    expected = weights.reshape(domain.shape) * point
+    dense = np.diag(weights)
+
+    def forbid_dense_diagonal(*args, **kwargs):
+        pytest.fail("Metric construction and actions must keep diagonal weights compact")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "diag", forbid_dense_diagonal)
+        metric = CoefficientMetric(weights, domain=domain)
+        weights[:] = 1.0
+        np.testing.assert_allclose(metric.apply(point), expected)
+        np.testing.assert_allclose(metric.solve(expected), point)
+
+    gram, root = metric.gram, metric.root
+    np.testing.assert_array_equal(gram, dense)
+    np.testing.assert_array_equal(root, np.sqrt(dense))
+    gram[:] = root[:] = 0.0
+    np.testing.assert_allclose(metric.apply(point), expected)
+
+
 @pytest.mark.parametrize("kind,tau", [("l2", 0.0), ("h1", 0.7)])
 def test_nonzero_prior_exact_affine_integrals(kind, tau):
     r"""Проверить штраф относительно ненулевого центра по независимым интегралам.

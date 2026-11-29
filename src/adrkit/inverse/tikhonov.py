@@ -7,6 +7,7 @@ from scipy.linalg import solve_triangular, qr
 from scipy.optimize import lsq_linear
 from . import linalg
 from ._numeric import real_array, real_scalar
+from .constraints import gradient_mapping
 
 
 @dataclass
@@ -187,12 +188,14 @@ class PositiveTikhonov:
         else:
             optimizer_success = True
         theta = self.column_scale * z
-        grad = self.C.T @ (self.C @ z - d)
-        projected = z - np.maximum(0, z - grad)
+        data_residual = self.B @ theta - white_y
+        penalty_residual = self.R @ (theta - self.theta0)
+        grad = self.C.T @ np.r_[data_residual, np.sqrt(self.alpha) * penalty_residual]
+        projected = gradient_mapping(theta / self.column_scale, grad)
         kkt = np.linalg.norm(projected, np.inf) / max(1, np.linalg.norm(rhs, np.inf))
         feasibility = max(0.0, -float(theta.min()))
-        residual2 = float(np.sum((self.B @ theta - white_y) ** 2))
-        penalty2 = float(np.sum((self.R @ (theta - self.theta0)) ** 2))
+        residual2 = float(np.sum(data_residual**2))
+        penalty2 = float(np.sum(penalty_residual**2))
         success = (
             optimizer_success
             and feasibility <= self.feasibility_tolerance

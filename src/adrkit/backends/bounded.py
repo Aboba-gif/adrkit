@@ -6,6 +6,7 @@ from operator import index
 import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import splu
+from adrkit._discretization import declares_for, transport_bounds, transport_coefficients
 from adrkit._numeric import real_array
 from adrkit.coefficients import (
     ADRUnits,
@@ -42,6 +43,24 @@ def _axis_operator(diffusion, velocity, count, spacing, *, neumann=False):
         diagonal[[0, -1]] = 2 * d
         upper[0] = lower[-1] = -2 * d
     return sparse.diags([lower, diagonal, upper], [-1, 0, 1], format="csc")
+
+
+def _generator_partials(derivatives):
+    """Convert derivatives of L to derivatives of the upwind generator Q = -L."""
+    return {
+        "diffusion": -derivatives["diffusion"],
+        "v_x": -derivatives["velocity_x"],
+        "v_y": -derivatives["velocity_y"],
+    }
+
+
+def _uses_upwind_transport(space):
+    """The cache and the native derivative matrices belong to this exact stencil."""
+    hooks = ("transport_generator", "generator_partials", "transport_derivatives")
+    return all(
+        getattr(getattr(space, name, None), "__func__", None) is getattr(BoundedResidual, name)
+        for name in hooks
+    )
 
 
 @dataclass
@@ -109,6 +128,8 @@ class BoundedResidual:
     """
 
     supports_field_coefficients = True
+    # The transport generator is affine on each fixed upwind velocity branch.
+    affine_transport = True
 
     def __init__(
         self, model, interior_points=23, time_steps=80, half_width=2.0, gamma=None, domain=None
@@ -249,17 +270,13 @@ class BoundedResidual:
         self._spatial_quadrature_weights = weights.ravel()
         self._spatial_quadrature_weights.flags.writeable = False
         initial = model.get("initial_state", 0.0)
-        if isinstance(initial, (tuple, list, np.ndarray)) and np.ndim(initial) != 0:
-            values = np.asarray(initial)
-            if (
-                values.shape != (self.size,)
-                or values.dtype.kind not in "iuf"
-                or not np.isfinite(values).all()
-            ):
+        if isinstance(initial, (tuple, list, np.ndarray)) and not is_scalar_constant(initial):
+            values = real_array(initial, name="initial_state", copy=True)
+            if values.shape != (self.size,):
                 raise ValueError(
                     "initial_state must be finite with shape (size,) in solver.xy order"
                 )
-            self._initial_state = np.array(values, dtype=float, copy=True)
+            self._initial_state = values
         else:
             unit = None if self.units is None else self.units.concentration
             self._initial_state = (
@@ -597,6 +614,45 @@ class BoundedResidual:
             "velocity_x": sparse.kron(iy, vx).tocsc(),
             "velocity_y": sparse.kron(vy, ix).tocsc(),
         }
+
+    def uniformization_rate(self, bounds):
+        """Bound max(-diag(Q)) over a box of constant (D, vx, vy)."""
+        box = transport_bounds(bounds)
+        vx, vy = np.max(np.abs(box[1:]), axis=1)
+        rate = 2 * box[0, 1] * (self.hx**-2 + self.hy**-2) + vx / self.hx + vy / self.hy
+        return float(np.nextafter(rate, np.inf))
+
+    def generator_partials(self, theta, *, zero_velocity_signs=None):
+        """Derivatives of the transport generator Q = -L on the chosen velocity branch."""
+        if not declares_for(self, "generator_partials", "transport_generator"):
+            raise CapabilityError(
+                "A changed transport generator requires its own generator_partials"
+            )
+        theta = transport_coefficients(theta)
+        return self._upwind_partials(theta, zero_velocity_signs)
+
+    def _upwind_partials(self, theta, signs):
+        derivatives = self.transport_derivatives(velocity=theta[1:3], zero_velocity_signs=signs)
+        return _generator_partials(derivatives)
+
+    def transport_generator(self, theta, partials=None):
+        """Assemble Q = -L for constant (D, vx, vy); growth is handled by the time method.
+
+        Cached derivatives of Q or L must belong to the current velocity sector.
+        """
+        theta = transport_coefficients(theta)
+        if partials is None:
+            # Either branch contributes zero on a zero-velocity axis.
+            partials = self._upwind_partials(theta, (1, 1))
+        else:
+            if "velocity_x" in partials:
+                partials = _generator_partials(partials)
+            for speed, name in zip(theta[1:3], ("v_x", "v_y")):
+                if np.any(np.sign(speed) * partials[name].diagonal() > 0):
+                    raise ValueError(
+                        f"Upwind partial for {name} is from the wrong velocity sector"
+                    )
+        return sum(theta[j] * partials[name] for j, name in enumerate(("diffusion", "v_x", "v_y")))
 
     def _reaction_parameters(self, time_index):
         if not self._variable_fields:

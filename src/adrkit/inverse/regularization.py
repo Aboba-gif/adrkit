@@ -1,7 +1,7 @@
 """Штрафы коэффициентов и явно заданные метрики Рисса."""
 
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve
+from scipy.linalg import cho_solve
 
 from adrkit.contracts import ScalarCapabilities
 from adrkit.sources import P1Basis
@@ -174,10 +174,9 @@ class CoefficientMetric:
         if np.iscomplexobj(gram):
             raise ValueError("Coefficient metric must be real")
         self._domain = domain
-        root = linalg.gram_root(gram, domain.size)
-        self._gram = root.T @ root
-        self._root = root
-        self._factor = cho_factor(self._gram, lower=True)
+        gram = real_array(gram, name="M")
+        self._root = linalg._spd_factor(gram, domain.size, "M").T
+        self._gram = gram.copy() if gram.ndim == 1 else self._root.T @ self._root
 
     @property
     def domain(self):
@@ -187,7 +186,12 @@ class CoefficientMetric:
     @property
     def gram(self):
         """Независимая копия положительно определённой матрицы метрики."""
-        return self._gram.copy()
+        return np.diag(self._gram) if self._gram.ndim == 1 else self._gram.copy()
+
+    @property
+    def root_diagonal(self):
+        """Копия диагонали корня при диагональном входе; иначе None."""
+        return self._root.copy() if self._root.ndim == 1 else None
 
     @property
     def root(self):
@@ -207,7 +211,7 @@ class CoefficientMetric:
 
             G=R^\mathsf{T}R.
         """
-        return self._root.copy()
+        return np.diag(self._root) if self._root.ndim == 1 else self._root.copy()
 
     def apply(self, x):
         """Применить матрицу метрики к коэффициентам.
@@ -223,6 +227,8 @@ class CoefficientMetric:
             Действие метрики той же формы.
         """
         x = self.domain.array(x)
+        if self._gram.ndim == 1:
+            return self._gram.reshape(self.domain.shape) * x
         return (self._gram @ x.ravel()).reshape(self.domain.shape)
 
     def solve(self, covector):
@@ -239,7 +245,9 @@ class CoefficientMetric:
             Градиент формы domain.shape в заданной метрике.
         """
         g = self.domain.array(covector)
-        return cho_solve(self._factor, g.ravel()).reshape(self.domain.shape)
+        if self._gram.ndim == 1:
+            return g / self._gram.reshape(self.domain.shape)
+        return cho_solve((self._root, False), g.ravel()).reshape(self.domain.shape)
 
 
 def build_penalty(kind, basis, center, alpha, *, tau=0.0, domain):
