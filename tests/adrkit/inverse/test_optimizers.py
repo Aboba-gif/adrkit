@@ -1,6 +1,7 @@
 """Спуск, ограничения и локальная сходимость нелинейных наименьших квадратов."""
 
 from fractions import Fraction
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -11,8 +12,9 @@ from adrkit.contracts import MapCapabilities
 from adrkit.errors import CapabilityError
 from adrkit.inverse import optimizers
 from adrkit.inverse.functionals import scalar_from_functions
+from adrkit.inverse.objectives import compose_maps
 from adrkit.maps import map_from_functions
-from adrkit.spaces import ArraySpace
+from adrkit.spaces import ArraySpace, matrix_map
 
 
 def space(size, axis):
@@ -316,6 +318,32 @@ def test_bad_declared_jacobian_does_not_silently_fall_back_to_jvp():
     )
     with pytest.raises(ValueError, match="Jacobian"):
         optimizers.solve_damped_gauss_newton(residual, [0.0, 0.0])
+
+
+@pytest.mark.parametrize("hidden", [0.0, 1.0])
+@pytest.mark.parametrize("provider", ["function", "external", "composition"])
+def test_missing_jacobian_entry_cannot_certify_stationarity(hidden, provider):
+    line = space(1, "parameter")
+    masked = np.ma.array([[hidden]], mask=True)
+    operations = SimpleNamespace(
+        predict=lambda x: x - 3, jvp=lambda x, h: h, jacobian=lambda x: masked
+    )
+    if provider == "function":
+        residual = map_from_functions(domain=line, codomain=line, **vars(operations))
+    else:
+        residual = MapCapabilities(operations, line, line, jvp=operations, jacobian=operations)
+        if provider == "composition":
+            residual = compose_maps(residual, matrix_map([[1.0]], domain=line, codomain=line))
+    with pytest.raises(ValueError, match="Jacobian.*masked"):
+        optimizers.solve_damped_gauss_newton(residual, [0.0])
+
+
+def test_matrix_map_keeps_open_entries_and_rejects_masked_coefficients():
+    line = space(1, "parameter")
+    with pytest.raises(ValueError, match="masked"):
+        matrix_map(np.ma.array([[3.0]], mask=True), domain=line, codomain=line)
+    mapping = matrix_map(np.ma.array([[3.0]], mask=False), domain=line, codomain=line)
+    np.testing.assert_array_equal(mapping.jacobian.jacobian([0.0]), [[3.0]])
 
 
 def test_coupled_box_step_is_not_a_clipped_unconstrained_step():

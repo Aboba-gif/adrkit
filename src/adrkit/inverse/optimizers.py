@@ -12,6 +12,7 @@ from adrkit.contracts import (
     require_capability,
     validate_scalar_capabilities,
 )
+from adrkit.maps import _jacobian_matrix
 from adrkit.spaces import ArraySpace
 from .constraints import box_bounds
 from ._numeric import real_scalar
@@ -518,18 +519,10 @@ def solve_damped_gauss_newton(
         nonlocal njev, njvp
         njev += 1
         if matrix_derivative is not None:
-            raw = np.asarray(
-                matrix_derivative.jacobian(domain.array(point.reshape(domain.shape), copy=True))
+            at = domain.array(point.reshape(domain.shape), copy=True)
+            matrix = _jacobian_matrix(
+                matrix_derivative.jacobian(at), domain, codomain, dtype=float, copy=True
             )
-            if (
-                raw.dtype.kind not in "iuf"
-                or raw.shape != (codomain.size, domain.size)
-                or not np.isfinite(raw).all()
-            ):
-                raise ValueError(
-                    "Residual Jacobian must be a finite real matrix of the declared shape"
-                )
-            matrix = np.array(raw, dtype=float, copy=True)
             return matrix, matrix.T @ values
         columns = []
         for j in range(domain.size):

@@ -9,6 +9,7 @@ from adrkit.contracts import (
     validate_map_capabilities,
     validate_scalar_capabilities,
 )
+from adrkit.maps import _jacobian_matrix
 from .misfit import QuadraticMisfit
 from .regularization import QuadraticPenalty
 from ._numeric import real_scalar
@@ -56,17 +57,10 @@ class _Composition:
             operation = require_capability(
                 stage.jacobian, operation="Jacobian", consumer="composition"
             )
-            matrix = np.asarray(operation.jacobian(point.copy()))
-            if (
-                matrix.dtype.kind not in "iuf"
-                or matrix.shape != (stage.codomain.size, stage.domain.size)
-                or not np.isfinite(matrix).all()
-            ):
-                raise ValueError("A composition stage returned an invalid Jacobian")
+            matrix = _jacobian_matrix(
+                operation.jacobian(point.copy()), stage.domain, stage.codomain
+            )
             with np.errstate(over="ignore", invalid="ignore"):
-                matrix = np.asarray(
-                    matrix, dtype=np.result_type(stage.domain.dtype, stage.codomain.dtype)
-                )
                 result = matrix.copy() if result is None else matrix @ result
             if not np.isfinite(result).all():
                 raise FloatingPointError("The composed Jacobian is not representable")

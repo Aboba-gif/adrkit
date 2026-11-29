@@ -140,6 +140,59 @@ def gaussian_kernel(lag, receiver, source, model):
     )
 
 
+def _kernel_breakpoints(receiver, source, model, max_lag):
+    """Разбить ось запаздывания около максимума ядра ADR."""
+    offset = np.subtract(receiver, source)
+    velocity = np.asarray(model.velocity)
+    if max_lag <= 0:
+        return np.empty(0)
+
+    # Для V = w² + 2Dt логарифмическая производная K равна
+    # (c - b*t - a*t²) / V². Числитель монотонно убывает на t >= 0.
+    d = model.diffusion
+    variance0 = model.footprint**2
+    speed2 = velocity @ velocity + 4 * model.reaction * d
+    a = d * speed2
+    b = variance0 * speed2 + (2 * d) ** 2
+    c = d * (offset @ offset) + variance0 * (
+        offset @ velocity - 2 * d - model.reaction * variance0
+    )
+    peak = 0.0
+    if c > 0:
+        peak = 2 * c / (b + np.hypot(b, 2 * np.sqrt(a) * np.sqrt(c)))
+    mode = min(peak, max_lag)
+    variance = variance0 + 2 * d * mode
+    # Внутри интервала это 1/sqrt(-log(K)''); у граничного максимума
+    # учитывается также расстояние, за которое log(K) меняется на единицу.
+    width = variance / np.sqrt(b + 2 * a * mode)
+    if mode == 0 or mode < peak:
+        slope_numerator = abs(c - mode * (b + a * mode))
+        if slope_numerator > 0:
+            width = min(width, variance / slope_numerator * variance)
+
+    distance = max(mode, max_lag - mode)
+    if not np.isfinite(width) or width <= 0:
+        raise ValueError("Kernel time scale is not representable")
+    levels = max(0, int(np.ceil(np.log2(distance) - np.log2(width))))
+    offsets = np.ldexp(width, np.arange(levels))
+    cuts = np.r_[mode - offsets, mode, mode + offsets]
+    return np.unique(cuts[(cuts > 0) & (cuts < max_lag)])
+
+
+def _kernel_panels(lower, upper, receiver, source, model, nodes, weights, cuts):
+    """Выдать индексы ячеек, узлы запаздывания и взвешенные значения ядра."""
+    lower = lower.copy()
+    for cut in (*cuts, np.inf):
+        selected = (lower < upper) & (lower < cut)
+        if selected.any():
+            end = np.minimum(upper[selected], cut)
+            span = (end - lower[selected])[:, None]
+            lags = lower[selected, None] + 0.5 * span * (nodes + 1)
+            kernel = gaussian_kernel(lags, receiver, source, model)
+            yield selected, lags, 0.5 * span * weights * kernel
+            lower[selected] = end
+
+
 def observation_matrix(times, receivers, source, edges, model, order=24):
     """Построить наблюдения кусочно-постоянного источника.
 
@@ -168,7 +221,10 @@ def observation_matrix(times, receivers, source, edges, model, order=24):
     Notes
     -----
     Временные интегралы ядра приближённо вычисляются квадратурой.
-    Интервалы после времени наблюдения дают нулевой вклад.
+    Интервалы после времени наблюдения дают нулевой вклад. Интеграл
+    разбивается в максимуме ядра по запаздыванию
+    и с обеих сторон от него на расстояниях в одну, две, четыре и далее
+    локальных временных ширины. Порядок задаёт число узлов на каждой части.
     У источника ядро быстро меняется при малых запаздываниях порядка
     ``footprint**2 / (2 * diffusion)``. Если интервал длиннее этого масштаба,
     проверяйте элементы матрицы с последовательным удвоением ``order``
@@ -179,7 +235,7 @@ def observation_matrix(times, receivers, source, edges, model, order=24):
     интенсивности на интервале [0, T] и наблюдения в момент T точный отклик
     равен ``log1p(2 * D * T / footprint**2) / (4 * pi * D)``.
     При D = 1 м²/с, footprint = 1 м и T = 3600 с это 0,706805 с/м².
-    Порядки 24, 96 и 192 дают соответственно 0,588354, 0,702128 и 0,706751 с/м².
+    Для этого примера при порядке 24 составная квадратура даёт 0,706805 с/м².
     """
     times = real_array(times, name="times")
     receivers = real_array(receivers, name="receivers")
@@ -200,14 +256,15 @@ def observation_matrix(times, receivers, source, edges, model, order=24):
     for receiver in np.unique(receivers, axis=0):
         sel = np.all(receivers == receiver, axis=1)
         t = times[sel, None]
-        lower = np.broadcast_to(edges[:-1], (len(t), len(edges) - 1))
-        upper = np.minimum(t, edges[1:])
-        width = np.maximum(0, upper - lower)
-        s = lower[..., None] + 0.5 * width[..., None] * (nodes + 1)
-        lag = np.maximum(0, t[..., None] - s)
-        A[sel] = (
-            0.5 * width * np.sum(gaussian_kernel(lag, receiver, source, model) * weights, axis=-1)
-        )
+        lower = np.maximum(0, t - edges[1:])
+        upper = t - edges[:-1]
+        cuts = _kernel_breakpoints(receiver, source, model, upper.max())
+        totals = np.zeros_like(upper)
+        for active, _, values in _kernel_panels(
+            lower, upper, receiver, source, model, nodes, weights, cuts
+        ):
+            totals[active] += values.sum(axis=1)
+        A[sel] = totals
     return A
 
 

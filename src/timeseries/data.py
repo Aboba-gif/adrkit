@@ -15,7 +15,7 @@ def localize_timestamps(ts: pd.Series, *, timezone: str | None, dst_policy: str)
     Parameters
     ----------
     ts : pandas.Series
-        Метки локального времени без часового пояса.
+        Метки локального времени без часового пояса в порядке наблюдений одного поста.
     timezone : str or None
         Часовой пояс pandas; ``None`` оставляет исходную Series.
     dst_policy : {'fail', 'shift', 'drop'}
@@ -260,9 +260,15 @@ def load_sources(specs, *, panel_spec, anchor=None):
                 )
 
             if time["timezone"] is not None:
-                stamps = localize_timestamps(
-                    stamps, timezone=time["timezone"], dst_policy=time["dst_policy"]
-                )
+                options = dict(timezone=time["timezone"], dst_policy=time["dst_policy"])
+                if time["dst_policy"] == "shift" and site_spec["kind"] == "column" and raw_rows:
+                    sites = [row[site_spec["column"]] for row in raw_rows]
+                    # Только повторения внутри одного поста определяют два прохождения часа.
+                    stamps = stamps.groupby(sites, sort=False).transform(
+                        localize_timestamps, **options
+                    )
+                else:
+                    stamps = localize_timestamps(stamps, **options)
         except Exception as exc:
             raise DataContractError(f"{source['id']}: incompatible timestamps/DST") from exc
         provenance.append(SourceProvenance(record, str(path), len(content)))

@@ -82,6 +82,49 @@ def test_daily_csv_uses_elapsed_hours_over_dst(csv_case, frequency):
     )
 
 
+def autumn_panel(csv_case, rows, *, policy="shift"):
+    specs, panel = csv_case()
+    clock = dict(clock="localized", timezone="Europe/Berlin", origin="2025-10-26 01:00:00")
+    panel.update(clock, start=clock["origin"], stop="2025-10-26 04:00:00", sites=["A", "B"])
+    specs[0]["time"].update(clock, dst_policy=policy)
+    specs[0]["route"] = "quarantine"
+    with Path(specs[0]["path"]).open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["time", "site", "value"])
+        writer.writerows(
+            (f"2025-10-26 {hour:02d}:00:00", site, value) for hour, site, value in rows
+        )
+    return build_data(specs, panel_spec=panel).load()
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_inference_uses_each_sites_sequence_during_autumn_fold(csv_case, interleaved):
+    a = [(1, "A", 10), (2, "A", 11), (2, "A", 12), (3, "A", 13)]
+    b = [(1, "B", 20), (2, "B", 21), (2, "B", 22), (3, "B", 23)]
+    rows = [row for pair in zip(a, b) for row in pair] if interleaved else a + b
+    panel = autumn_panel(csv_case, rows).panel
+    np.testing.assert_array_equal(panel.values[:, :, 0], [[10, 20], [11, 21], [12, 22], [13, 23]])
+    assert [stamp.tz_convert("UTC").hour for stamp in panel.times] == [23, 0, 1, 2]
+    for accepted in panel.row_origins:
+        _, site, value = rows[accepted.row.row_number - 2]
+        assert accepted.row.site == site
+        assert panel.values[accepted.index] == value
+
+
+@pytest.mark.parametrize("first,second", [("A", "B"), ("B", "A")])
+def test_lone_repeated_hours_from_different_sites_are_ambiguous(csv_case, first, second):
+    with pytest.raises(DataContractError, match="DST"):
+        autumn_panel(csv_case, [(2, first, 10), (2, second, 20)])
+
+
+def test_drop_quarantines_both_sites_ambiguous_observations(csv_case):
+    loaded = autumn_panel(
+        csv_case, [(1, "A", 5), (1, "B", 7), (2, "A", 10), (2, "B", 20)], policy="drop"
+    )
+    assert [record.row.site for record in loaded.quarantine] == ["A", "B"]
+    assert np.isnan(loaded.panel.values[1:3, :, 0]).all()
+
+
 @pytest.mark.parametrize("failure", ["duplicate_id", "units", "clock", "unknown"])
 def test_data_contract_rejects_ambiguous_inputs(csv_case, failure):
     specs, panel = csv_case()

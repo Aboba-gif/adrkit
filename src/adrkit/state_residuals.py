@@ -6,23 +6,15 @@ from typing import Callable
 import numpy as np
 from scipy import sparse
 
+from adrkit._numeric import real_array
+
 
 def _arguments(state, points, time):
-    points = np.asarray(points)
-    state = np.asarray(state)
-    if (
-        points.ndim != 2
-        or points.shape[1] != 2
-        or not len(points)
-        or points.dtype.kind not in "iuf"
-        or not np.isfinite(points).all()
-    ):
+    points = real_array(points, name="StateResidual points", copy=True)
+    state = real_array(state, name="StateResidual state", copy=True)
+    if points.ndim != 2 or points.shape[1] != 2 or not len(points):
         raise ValueError("StateResidual requires finite real points with shape (n,2)")
-    if (
-        state.shape != (len(points),)
-        or state.dtype.kind not in "iuf"
-        or not np.isfinite(state).all()
-    ):
+    if state.shape != (len(points),):
         raise ValueError("StateResidual requires a finite real state with shape (n,)")
     if (
         isinstance(time, (bool, np.bool_))
@@ -30,11 +22,7 @@ def _arguments(state, points, time):
         or not np.isfinite(time)
     ):
         raise ValueError("StateResidual requires a finite real physical time")
-    return (
-        np.array(state, dtype=float, copy=True),
-        np.array(points, dtype=float, copy=True),
-        float(time),
-    )
+    return state, points, float(time)
 
 
 @dataclass(frozen=True)
@@ -122,27 +110,21 @@ class StateResidual:
         operation = self.jacobian if derivative else self.value
         result = operation(state, points, time)
         if not derivative:
-            array = np.asarray(result)
-            if (
-                array.shape != (count,)
-                or array.dtype.kind not in "iuf"
-                or not np.isfinite(array).all()
-            ):
+            array = real_array(result, name="StateResidual value", copy=True)
+            if array.shape != (count,):
                 raise ValueError("StateResidual value must be finite real values with shape (n,)")
-            return np.array(array, dtype=float, copy=True)
+            return array
         if sparse.issparse(result):
+            if np.ma.is_masked(getattr(result, "data", None)):
+                raise ValueError("StateResidual Jacobian contains masked values")
             if result.shape != (count, count) or result.dtype.kind not in "iuf":
                 raise ValueError("StateResidual Jacobian must be a finite real (n,n) matrix")
             matrix = sparse.csc_matrix(result, dtype=float, copy=True)
         else:
-            array = np.asarray(result)
-            if (
-                array.shape != (count, count)
-                or array.dtype.kind not in "iuf"
-                or not np.isfinite(array).all()
-            ):
+            array = real_array(result, name="StateResidual Jacobian")
+            if array.shape != (count, count):
                 raise ValueError("StateResidual Jacobian must be a finite real (n,n) matrix")
-            matrix = sparse.csc_matrix(np.array(array, dtype=float, copy=True))
+            matrix = sparse.csc_matrix(array)
         matrix.sum_duplicates()
         if not np.isfinite(matrix.data).all():
             raise ValueError("StateResidual Jacobian must be a finite real (n,n) matrix")

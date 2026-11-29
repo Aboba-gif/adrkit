@@ -71,7 +71,7 @@ def test_kalman_kernel_prediction_unchanged_and_state_is_not_mutated(mode):
         train.protocol_id,
         train.population_id,
         json.dumps(dict(json.loads(input_layout(train)), frequency="60min"), sort_keys=True),
-        np.array([[[-4.0, -5.0, -2.0, 0.3, -1.0]]]),
+        np.ma.array([[[-4.0, -5.0, -2.0, 0.3, -1.0]]], mask=False),
     )
     coefficients = state.theta.copy()
     result = imputer.predict(test, fitted=state)
@@ -126,6 +126,15 @@ def kalman_parameters():
     return dict(period=8, harmonics=1, maxiter=2, mode="interior")
 
 
+@pytest.mark.parametrize("hidden", [0.0, 10.0])
+@pytest.mark.parametrize("nested", [False, True])
+def test_kalman_fitted_state_rejects_masked_log_observation_variance(hidden, nested):
+    row = np.ma.array([0.0, 0.0, 0.0, 0.0, hidden], mask=[False] * 4 + [True])
+    theta = [[row]] if nested else row.reshape(1, 1, 5)
+    with pytest.raises(DataContractError, match="Kalman fitted coefficients"):
+        KalmanState(KalmanParameters(**kalman_parameters()), "protocol", "train", "axes", theta)
+
+
 def test_kalman_default_parameters_are_normalized_and_serialized():
     requested = kalman_parameters()
     expected = dict(requested, initial_variance=10.0, x0=None)
@@ -163,6 +172,7 @@ def test_kalman_initial_variance_rejects_invalid_values(variance):
         [1.0, np.nan, 3.0, 4.0, 5.0],
         [1.0, np.inf, 3.0, 4.0, 5.0],
         [1j, 2.0, 3.0, 4.0, 5.0],
+        np.ma.array(np.zeros(5), mask=[False] * 4 + [True]),
     ],
 )
 def test_kalman_initial_point_requires_five_finite_real_values(point):

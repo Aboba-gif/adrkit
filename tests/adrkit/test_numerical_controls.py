@@ -447,6 +447,49 @@ def test_projected_weighted_affine_fit_matches_independent_normal_equations(alph
     )
 
 
+@pytest.mark.parametrize("initial_point", [None, np.zeros(2)])
+@pytest.mark.parametrize("scale", [0.25, 1.0, 8.0])
+def test_projected_fit_resolves_nearly_identical_source_columns(initial_point, scale):
+    matrix = scale * np.array([[1.0, 1.0], [0.0, 1e-8]])
+    observed = matrix @ np.ones(2)
+    model = SimpleNamespace(predict=lambda x: matrix @ x, vjp=lambda x, z: matrix.T @ z)
+    result = fit(
+        model,
+        observed,
+        IdentityMetric(),
+        np.zeros((2, 2)),
+        0,
+        matrix,
+        np.zeros(2),
+        initial_point=initial_point,
+    )
+    assert result["accepted"]
+    np.testing.assert_allclose(result["coefficients"], [1, 1], rtol=1e-13)
+    np.testing.assert_allclose(result["prediction"], observed, rtol=1e-13)
+
+
+def test_projected_fit_distinguishes_flat_subproblem_from_identifying_penalty():
+    matrix = np.array([[1.0, 1.0]])
+    model = SimpleNamespace(predict=lambda x: matrix @ x, vjp=lambda x, z: matrix.T @ z)
+    args = (model, [1.0], IdentityMetric(), np.diag([0.0, 1e-16]))
+    with pytest.raises(np.linalg.LinAlgError, match="rank|positive definite"):
+        fit(*args, 0.0, matrix, [0.0])
+    result = fit(*args, 1.0, matrix, [0.0])
+    assert result["accepted"]
+    np.testing.assert_allclose(result["coefficients"], [1.0, 0.0], atol=1e-14)
+
+
+def test_projected_subproblem_preserves_admissible_negative_gram_direction():
+    gram = np.diag([0.0, -1e-16])
+    matrix = np.diag([1.0, 2e-8])
+    model = SimpleNamespace(predict=lambda x: matrix @ x, vjp=lambda x, z: matrix.T @ z)
+    result = fit(model, [1.0, 1.5e-8], IdentityMetric(), gram, 1.0, matrix, np.zeros(2))
+    assert result["accepted"]
+    np.testing.assert_allclose(result["coefficients"], [1.0, 1.0], rtol=1e-13)
+    with pytest.raises(np.linalg.LinAlgError):
+        fit(model, [1.0, 1.5e-8], IdentityMetric(), gram, 5.0, matrix, np.zeros(2))
+
+
 def test_projected_semidefinite_gram_preserves_unpenalized_coordinate():
     result = fit(
         LinearFit(), [1.0, 2.0], IdentityMetric(), np.diag([1.0, 0.0]), 0.1, np.eye(2), np.zeros(2)

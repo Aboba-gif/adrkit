@@ -104,11 +104,11 @@ def test_whole_space_quadrature_converges_at_a_collocated_receiver():
         4 * np.pi * transport.diffusion
     )
     errors = []
-    for order in (24, 48, 96, 192):
+    for order in (2, 4, 8, 24):
         matrix = observation_matrix([duration], [[0, 0]], [0, 0], [0, duration], transport, order)
         errors.append(abs(matrix.item() / exact - 1))
     assert all(new < old for old, new in zip(errors, errors[1:]))
-    assert errors[-1] < 8e-5
+    assert errors[-1] < 2e-14
 
 
 @pytest.mark.parametrize("field", ["diffusion", "velocity", "reaction", "footprint"])

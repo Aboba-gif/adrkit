@@ -64,6 +64,8 @@ def test_successful_fit_owns_optimizer_coefficients_and_returns_model(monkeypatc
         (np.zeros(5), np.nan),
         (np.zeros(5), np.inf),
         (np.zeros(5), np.array([1.0])),
+        (np.ma.array(np.zeros(5), mask=[False] * 4 + [True]), 1.0),
+        (np.zeros(5), np.ma.array(1.0, mask=True)),
     ],
 )
 def test_unusable_successful_result_cannot_replace_previous_theta(
@@ -130,6 +132,14 @@ def test_selected_initial_variance_changes_first_prediction_covariance(variance)
 def test_invalid_initial_variance_is_rejected_at_construction(variance):
     with pytest.raises(ValueError, match="initial_variance"):
         KalmanDLM(period=8, harmonics=1, initial_variance=variance)
+
+
+def test_masked_kalman_parameters_are_rejected_by_direct_kernel():
+    missing = np.ma.array(np.zeros(5), mask=[False] * 4 + [True])
+    with pytest.raises(ValueError, match="theta"):
+        KalmanDLM(period=8, theta=missing)
+    with pytest.raises(ValueError, match="x0"):
+        KalmanDLM(period=8).fit(np.arange(8.0), x0=missing)
 
 
 @pytest.mark.parametrize(

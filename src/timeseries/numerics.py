@@ -11,6 +11,13 @@ from scipy import optimize
 from scipy.interpolate import PchipInterpolator
 
 
+def _has_masked(value):
+    """Искать пропущенный параметр до преобразования вложенных массивов NumPy."""
+    if isinstance(value, (list, tuple)):
+        return any(_has_masked(item) for item in value)
+    return np.ma.is_masked(value)
+
+
 def fill_linear(y: np.ndarray) -> tuple[np.ndarray, None]:
     """Заполнить пропуски ряда линейной интерполяцией.
 
@@ -137,6 +144,8 @@ class KalmanDLM:
     T: np.ndarray = field(init=False, repr=False)
 
     def __post_init__(self):
+        if _has_masked(self.theta):
+            raise ValueError("theta contains masked coefficients")
         if (
             isinstance(self.initial_variance, bool)
             or not isinstance(self.initial_variance, Real)
@@ -231,6 +240,8 @@ class KalmanDLM:
         в стандартное отклонение (SD)
         методов ``smooth`` и ``filter_only``.
         """
+        if _has_masked(x0):
+            raise ValueError("x0 contains masked coefficients")
         if x0 is None:
             v = np.nanvar(y)
             x0 = np.array(
@@ -249,7 +260,7 @@ class KalmanDLM:
             options={"maxiter": maxiter},
         )
         error = f"Kalman fit did not return a usable solution (status {res.status}): {res.message}"
-        if not res.success:
+        if not res.success or _has_masked(res.x) or _has_masked(res.fun):
             raise RuntimeError(error)
         try:
             theta = np.asarray(res.x)

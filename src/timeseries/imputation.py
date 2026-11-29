@@ -8,7 +8,7 @@ import json
 import numpy as np
 import pandas as pd
 
-from .numerics import HGBFiller, KalmanDLM, SoftImpute, fill_linear, fill_pchip
+from .numerics import HGBFiller, KalmanDLM, SoftImpute, _has_masked, fill_linear, fill_pchip
 
 
 @dataclass(frozen=True)
@@ -332,6 +332,8 @@ class KalmanParameters:
             raise DataContractError("kalman_dlm.initial_variance: finite positive number required")
         object.__setattr__(self, "initial_variance", variance)
         if self.x0 is not None:
+            if _has_masked(self.x0):
+                raise DataContractError("kalman_dlm.x0: five finite real numbers required")
             values = np.asarray(self.x0, dtype=object)
             if values.shape != (5,) or any(
                 isinstance(v, (bool, np.bool_))
@@ -529,11 +531,12 @@ class KalmanState:
         from .contracts import DataContractError, snapshot
 
         shape = np.shape(self.theta)
-        if len(shape) != 3 or shape[-1] != 5 or not np.isfinite(self.theta).all():
+        if len(shape) != 3 or shape[-1] != 5 or _has_masked(self.theta):
             raise DataContractError("invalid Kalman fitted coefficients")
-        object.__setattr__(
-            self, "theta", snapshot(self.theta, dtype=float, shape=shape, name="theta")
-        )
+        theta = snapshot(self.theta, dtype=float, shape=shape, name="theta")
+        if not np.isfinite(theta).all():
+            raise DataContractError("invalid Kalman fitted coefficients")
+        object.__setattr__(self, "theta", theta)
 
 
 @dataclass(frozen=True)

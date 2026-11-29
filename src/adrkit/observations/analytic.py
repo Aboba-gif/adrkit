@@ -4,7 +4,8 @@ from dataclasses import dataclass
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 
-from adrkit.backends.whole_space import Transport, gaussian_kernel
+from adrkit._numeric import real_array, real_scalar
+from adrkit.backends.whole_space import Transport, _kernel_breakpoints, _kernel_panels
 from adrkit.sources import P1Basis
 from adrkit.spaces import matrix_map
 
@@ -38,24 +39,15 @@ class SensorSpec:
     length_unit: str
 
     def __init__(self, times, receivers, *, windows=None, time_unit="s", length_unit="m"):
-        times, receivers = np.asarray(times, float), np.asarray(receivers, float)
-        if (
-            times.ndim != 1
-            or not len(times)
-            or receivers.shape != (len(times), 2)
-            or not np.isfinite(times).all()
-            or not np.isfinite(receivers).all()
-        ):
+        times = real_array(times, name="sensor times")
+        receivers = real_array(receivers, name="sensor receivers")
+        if times.ndim != 1 or not len(times) or receivers.shape != (len(times), 2):
             raise ValueError("Finite times and paired 2D receivers required")
         if not time_unit or not length_unit:
             raise ValueError("Explicit time and length units required")
         if windows is not None:
-            windows = np.asarray(windows, float)
-            if (
-                windows.shape != times.shape
-                or not np.isfinite(windows).all()
-                or np.any(windows <= 0)
-            ):
+            windows = real_array(windows, name="sensor windows")
+            if windows.shape != times.shape or np.any(windows <= 0):
                 raise ValueError("One positive backward window width per row required")
             windows = tuple(windows.tolist())
         object.__setattr__(self, "times", tuple(times.tolist()))
@@ -81,8 +73,8 @@ class SpatialSource:
     length_unit: str = "m"
 
     def __post_init__(self):
-        position = np.asarray(self.position, float)
-        if position.shape != (2,) or not np.isfinite(position).all() or not self.length_unit:
+        position = real_array(self.position, name="source position")
+        if position.shape != (2,) or not self.length_unit:
             raise ValueError("A finite fixed spatial delta position and length unit required")
         object.__setattr__(self, "position", tuple(position.tolist()))
 
@@ -106,6 +98,42 @@ class Quadrature:
             or self.order < 2
         ):
             raise ValueError("Gauss order must be an integer >= 2")
+
+
+def _p1_observation_row(ages, durations, width, receiver, source, model, nodes, weights):
+    """Отклик линейных функций ячеек в координатах запаздывания."""
+    # В ячейке возраст источника u = t_obs - t_src лежит в [a, b].
+    a, b = ages[1:], ages[:-1]
+    cuts = _kernel_breakpoints(receiver, source, model, b[0])
+    if width is None:
+        bounds = (np.maximum(0.0, a), b)
+    else:
+        # При запаздывании l из окна видна часть [a, b] внутри [l, l + width].
+        # Границы пересечения меняют формулу при l = a-width, a, b-width, b.
+        bounds = (
+            np.maximum(0.0, a - width),
+            np.maximum(0.0, np.minimum(a, b - width)),
+            np.maximum(0.0, np.maximum(a, b - width)),
+            b,
+        )
+    row = np.zeros(len(ages))
+    for left, right in zip(bounds[:-1], bounds[1:]):
+        for active, lag, weighted_kernel in _kernel_panels(
+            left, right, receiver, source, model, nodes, weights, cuts
+        ):
+            distance = b[active, None] - lag
+            if width is not None:
+                # Границы в координатах u-l сохраняют даже субмикросекундное
+                # окно. Среднее линейной функции равно её значению в середине.
+                lo = np.maximum(0.0, a[active, None] - lag)
+                hi = np.minimum(width, distance)
+                overlap = np.maximum(0.0, hi - lo)
+                weighted_kernel = weighted_kernel * (overlap / width)
+                distance = (distance - lo) - 0.5 * overlap
+            right_hat = distance / durations[active, None]
+            row[:-1][active] += np.sum(weighted_kernel * (1.0 - right_hat), axis=1)
+            row[1:][active] += np.sum(weighted_kernel * right_hat, axis=1)
+    return row
 
 
 def p1_response(
@@ -156,6 +184,8 @@ def p1_response(
     :math:`x_0` — `spatial_source.position`; :math:`u` — время источника.
     До начала интервала базиса отклик нулевой. Оконные наблюдения
     дополнительно усредняются по времени с делением на полную ширину.
+    После смены порядка интегрирования линейная функция источника интегрируется
+    точно по её пересечению с окном. Квадратура остаётся только по запаздыванию.
     Численные единицы времени, длины и интенсивности согласует вызывающий код.
     """
     if not isinstance(basis, P1Basis) or not isinstance(sensors, SensorSpec):
@@ -166,11 +196,8 @@ def p1_response(
         raise TypeError("Explicit Quadrature required")
     if basis.time_unit != sensors.time_unit or sensors.length_unit != spatial_source.length_unit:
         raise ValueError("Source and sensors must use matching time/length units")
-    if (
-        isinstance(coefficient_scale, (bool, np.bool_))
-        or not np.isfinite(coefficient_scale)
-        or coefficient_scale <= 0
-    ):
+    coefficient_scale = real_scalar(coefficient_scale, name="coefficient_scale")
+    if coefficient_scale <= 0:
         raise ValueError("Positive finite coefficient scale required")
     if (
         domain.shape != (basis.size,)
@@ -180,33 +207,19 @@ def p1_response(
         raise ValueError("Spaces must match ordered P1 knots and observation rows")
     nodes, weights = leggauss(quadrature.order)
     knots = basis.knots
-
-    def snapshot(time, receiver):
-        upper = np.minimum(time, knots[1:])
-        widths = np.maximum(0.0, upper - knots[:-1])
-        source_times = knots[:-1, None] + 0.5 * widths[:, None] * (nodes + 1)
-        kernel = gaussian_kernel(
-            np.maximum(0.0, time - source_times), receiver, spatial_source.position, transport
-        )
-        weighted = 0.5 * widths[:, None] * weights * kernel
-        fraction = (source_times - knots[:-1, None]) / np.diff(knots)[:, None]
-        values = np.zeros(basis.size)
-        values[:-1] += np.sum(weighted * (1 - fraction), axis=1)
-        values[1:] += np.sum(weighted * fraction, axis=1)
-        return values
-
+    durations = np.diff(knots)
     matrix = np.zeros((len(sensors.times), basis.size))
     for row, (time, receiver) in enumerate(zip(sensors.times, sensors.receivers)):
-        if sensors.windows is None:
-            matrix[row] = snapshot(time, receiver)
-        else:
-            width = sensors.windows[row]
-            lower = max(knots[0], time - width)
-            if lower >= time:
-                continue
-            breaks = np.unique(np.r_[lower, knots[(knots > lower) & (knots < time)], time])
-            for left, right in zip(breaks[:-1], breaks[1:]):
-                obs_times = left + 0.5 * (right - left) * (nodes + 1)
-                responses = np.array([snapshot(t, receiver) for t in obs_times])
-                matrix[row] += 0.5 * (right - left) * (weights @ responses) / width
+        if time > knots[0]:
+            width = None if sensors.windows is None else sensors.windows[row]
+            matrix[row] = _p1_observation_row(
+                time - knots,
+                durations,
+                width,
+                receiver,
+                spatial_source.position,
+                transport,
+                nodes,
+                weights,
+            )
     return matrix_map(coefficient_scale * matrix, domain=domain, codomain=codomain)

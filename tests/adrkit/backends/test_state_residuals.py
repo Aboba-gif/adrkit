@@ -349,6 +349,22 @@ def test_invalid_arguments_fail_before_calling_law(state, points, time):
         law.evaluate(state, points, time)
 
 
+@pytest.mark.parametrize("storage", ["dense", "sparse"])
+@pytest.mark.parametrize("hidden", [0.0, 1.0])
+def test_masked_entries_in_state_jacobian_are_rejected_before_assembly(storage, hidden):
+    dense = np.ma.array([[hidden]], mask=True)
+    if storage == "sparse":
+        from scipy.sparse import csr_matrix
+
+        jacobian = csr_matrix([[1.0]])
+        jacobian.data = dense.ravel()
+    else:
+        jacobian = dense
+    law = StateResidual(lambda c, xy, t: c, lambda c, xy, t: jacobian, pure=True)
+    with pytest.raises(ValueError, match="Jacobian.*masked"):
+        law.evaluate([0.0], [[0.0, 0.0]], 0.0, derivative=True)
+
+
 def test_explicit_callbacks_purity_and_snapshot_result_are_required():
     value, jacobian = lambda c, xy, t: c, lambda c, xy, t: np.eye(len(c))
     with pytest.raises(TypeError, match="Jacobian"):

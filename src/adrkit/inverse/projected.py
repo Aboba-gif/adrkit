@@ -93,6 +93,35 @@ class FitMetric(Protocol):
         ...
 
 
+def _affine_factor(white, gram, alpha):
+    """Вернуть R и L, где R.T @ R = H и R.T @ L = white.T."""
+    n = white.shape[1]
+    design = white
+    negative_rows = np.empty((0, n))
+    if alpha > 0:
+        values, vectors = np.linalg.eigh(gram)
+        rows = (np.sqrt(alpha) * np.sqrt(np.abs(values)))[:, None] * vectors.T
+        design = np.vstack((white, rows[values > 0]))
+        negative_rows = rows[values < 0]
+
+    scales = np.max(np.abs(design), axis=0, initial=0.0)
+    if design.shape[0] < n or np.any(scales == 0):
+        raise np.linalg.LinAlgError("Affine subproblem must have full column rank")
+    q, r = np.linalg.qr(design / scales, mode="reduced")
+    if np.linalg.matrix_rank(r) < n:
+        raise np.linalg.LinAlgError("Affine subproblem must have full column rank")
+    root = r * scales
+    data_projection = q[: white.shape[0]].T
+    if negative_rows.size:
+        # Допускаемая округлением отрицательная часть G сохраняется в H.
+        # В координатах z = R a её нужно вычесть из единичной метрики.
+        transform = solve_triangular(root.T, negative_rows.T, lower=True)
+        correction = cholesky(np.eye(n) - transform @ transform.T, lower=False)
+        root = correction @ root
+        data_projection = solve_triangular(correction.T, data_projection, lower=True)
+    return root, data_projection
+
+
 def fit(
     prediction,
     observations,
@@ -252,12 +281,12 @@ def fit(
             raise ValueError(
                 "initial_point must be a nonnegative coefficient vector of shape (n,)"
             )
-    white = metric.whiten_matrix(jacobian)
-    hessian = white.T @ white + alpha * penalty_matrix
-    root = cholesky(hessian, lower=False)
+    white = real_array(metric.whiten_matrix(jacobian), name="whitened Jacobian")
+    if white.shape != jacobian.shape:
+        raise ValueError("Whitened Jacobian must preserve the shape of the affine model")
+    root, data_projection = _affine_factor(white, penalty_matrix, alpha)
     if initial_point is None:
-        target = white.T @ metric.whiten(observations - offset)
-        initial_rhs = solve_triangular(root.T, target, lower=True)
+        initial_rhs = data_projection @ metric.whiten(observations - offset)
         point = nnls(root, initial_rhs, maxiter=nnls_max_iterations)[0]
     status = "iteration_limit"
     for iteration in range(max_iterations + 1):
@@ -279,7 +308,13 @@ def fit(
             break
         if iteration == max_iterations:
             break
-        rhs = solve_triangular(root.T, hessian @ point - gradient, lower=True)
+        # R.T @ rhs = H @ point - gradient. Проецируем невязку до
+        # транспонирования, чтобы сохранить слабые направления аффинной модели.
+        affine_rhs = white @ point - metric.whiten(residual)
+        nonlinear_correction = gd - jacobian.T @ precision
+        rhs = data_projection @ affine_rhs - solve_triangular(
+            root.T, nonlinear_correction, lower=True
+        )
         destination = nnls(root, rhs, maxiter=nnls_max_iterations)[0]
         direction = destination - point
         slope = float(gradient @ direction)

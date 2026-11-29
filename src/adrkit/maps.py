@@ -4,10 +4,21 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from adrkit._numeric import real_array
 from adrkit.contracts import MapCapabilities, require_capability
 from adrkit.spaces import ArraySpace
 
 __all__ = ["map_from_functions"]
+
+
+def _jacobian_matrix(value, domain, codomain, *, dtype=None, copy=False):
+    """Проверить объявленную матрицу производной до потери маски и после смены типа."""
+    if dtype is None:
+        dtype = np.result_type(domain.dtype, codomain.dtype)
+    matrix = real_array(value, name="Jacobian", dtype=dtype, copy=copy)
+    if matrix.shape != (codomain.size, domain.size):
+        raise ValueError("Jacobian must have shape (codomain.size, domain.size)")
+    return matrix
 
 
 @dataclass(frozen=True)
@@ -42,22 +53,7 @@ class _FunctionMap:
             self.matrix_derivative, operation="Jacobian", consumer="function map"
         )
         at = self.domain.array(at, name="at", copy=True)
-        raw = np.asarray(action(at))
-        if (
-            raw.dtype.kind not in "iuf"
-            or raw.shape != (self.codomain.size, self.domain.size)
-            or not np.isfinite(raw).all()
-        ):
-            raise ValueError(
-                "Jacobian must be a finite real matrix of shape (codomain.size, domain.size)"
-            )
-        with np.errstate(over="ignore", invalid="ignore"):
-            matrix = np.array(
-                raw, dtype=np.result_type(self.domain.dtype, self.codomain.dtype), copy=True
-            )
-        if not np.isfinite(matrix).all():
-            raise ValueError("Jacobian must remain finite in the declared dtype")
-        return matrix
+        return _jacobian_matrix(action(at), self.domain, self.codomain, copy=True)
 
 
 def map_from_functions(*, domain, codomain, predict, jvp=None, vjp=None, jacobian=None):

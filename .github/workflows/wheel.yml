@@ -34,7 +34,7 @@ jobs:
           import adrkit
           import timeseries
 
-          dist = distribution("adrkit-timeseries")
+          dist = distribution("adrkit")
           for module in (adrkit, timeseries):
               installed = dist.locate_file(f"{module.__name__}/__init__.py")
               assert Path(module.__file__).resolve() == installed.resolve()

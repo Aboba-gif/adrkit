@@ -290,6 +290,8 @@ class MatrixMap(_LinearMap):
     """
 
     def __init__(self, matrix, domain, codomain):
+        if _contains_masked_values(matrix):
+            raise ValueError("Matrix contains masked values")
         if np.iscomplexobj(matrix):
             raise ValueError("Matrix must be real")
         self._matrix = np.array(matrix, dtype=domain.dtype, copy=True)
