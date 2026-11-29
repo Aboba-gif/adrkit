@@ -19,12 +19,13 @@ def main():
     )
     point, direction = np.array([0.4, 0.6, 0.8]), np.array([0.2, -0.1, 0.3])
     step = 1e-6
-    numerical = (
-        mapping.predict.predict(point + step * direction)
-        - mapping.predict.predict(point - step * direction)
-    ) / (2 * step)
-    np.testing.assert_allclose(mapping.jvp.jvp(point, direction), numerical, rtol=1e-8, atol=1e-9)
-    print(mapping.predict.predict(point))
+    numerical = (mapping(point + step * direction) - mapping(point - step * direction)) / (
+        2 * step
+    )
+    np.testing.assert_allclose(
+        mapping.apply_jvp(point, direction), numerical, rtol=1e-8, atol=1e-9
+    )
+    print(mapping(point))
 
 
 if __name__ == "__main__":

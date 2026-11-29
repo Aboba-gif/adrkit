@@ -31,11 +31,11 @@ def main():
     direction = np.array([0.2, -0.1, 0.3, 0.4, -0.2])
     covector = np.array([0.3, -0.2, 0.8])
     np.testing.assert_allclose(
-        covector @ mapping.jvp.jvp(point, direction),
-        direction @ mapping.vjp.vjp(point, covector),
+        covector @ mapping.apply_jvp(point, direction),
+        direction @ mapping.apply_vjp(point, covector),
         rtol=1e-14,
     )
-    print(mapping.predict.predict(point))
+    print(mapping(point))
 
 
 if __name__ == "__main__":

@@ -20,37 +20,39 @@ class _Composition:
     def __init__(self, stages):
         self.stages = stages
 
-    def _trace(self, x):
-        values = [self.stages[0].domain.array(x, copy=True)]
-        for stage in self.stages:
-            values.append(
-                stage.codomain.array(stage.predict.predict(values[-1].copy()), copy=True)
-            )
-        return values
+    @staticmethod
+    def _predict_stage(stage, point):
+        return stage.codomain.array(stage(point), copy=True)
 
     def predict(self, x):
-        return self._trace(x)[-1]
+        point = self.stages[0].domain.array(x, copy=True)
+        for stage in self.stages:
+            point = self._predict_stage(stage, point)
+        return point
+
+    def _linearization_points(self, at):
+        point = self.stages[0].domain.array(at, copy=True)
+        for stage in self.stages:
+            # An external prediction may modify its input before the derivative uses it.
+            next_point = self._predict_stage(stage, point.copy())
+            yield stage, point
+            point = next_point
 
     def jvp(self, at, direction):
         h = self.stages[0].domain.array(direction, copy=True)
-        values = self._trace(at)
-        for stage, x in zip(self.stages, values):
-            operation = require_capability(stage.jvp, operation="JVP", consumer="composition")
-            h = stage.codomain.array(operation.jvp(x.copy(), h.copy()), copy=True)
+        for stage, x in self._linearization_points(at):
+            h = stage.codomain.array(stage.apply_jvp(x, h), copy=True)
         return h
 
     def vjp(self, at, cotangent):
         g = self.stages[-1].codomain.array(cotangent, copy=True)
-        values = self._trace(at)
-        for stage, x in reversed(list(zip(self.stages, values))):
-            operation = require_capability(stage.vjp, operation="VJP", consumer="composition")
-            g = stage.domain.array(operation.vjp(x.copy(), g.copy()), copy=True)
+        for stage, x in reversed(list(self._linearization_points(at))):
+            g = stage.domain.array(stage.apply_vjp(x, g), copy=True)
         return g
 
     def jacobian(self, at):
-        values = self._trace(at)
         result = None
-        for stage, point in zip(self.stages, values):
+        for stage, point in self._linearization_points(at):
             operation = require_capability(
                 stage.jacobian, operation="Jacobian", consumer="composition"
             )

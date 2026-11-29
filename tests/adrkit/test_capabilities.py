@@ -1,6 +1,7 @@
 """Неподдерживаемые операции явно отклоняются до численных вычислений."""
 
 from types import SimpleNamespace
+import weakref
 
 import numpy as np
 import pytest
@@ -33,6 +34,51 @@ class JVPOnly(ForbiddenPredict):
 
 def forbidden_operation(*args):
     raise AssertionError("assembly must not evaluate a component")
+
+
+def test_map_calls_preserve_external_providers_and_declared_capabilities():
+    domain = layout()
+    provider = SimpleNamespace(
+        predict=lambda x: x**2,
+        jvp=lambda x, h: 2 * x * h,
+        vjp=lambda x, z: 2 * x * z,
+    )
+    mapping = MapCapabilities(provider, domain, domain, provider, provider)
+    x = np.array([3.0, -2.0])
+    np.testing.assert_array_equal(mapping(x), [9.0, 4.0])
+    np.testing.assert_array_equal(mapping.apply_jvp(x, np.ones(2)), [6.0, -4.0])
+    np.testing.assert_array_equal(mapping.apply_vjp(x, x), [18.0, 8.0])
+    assert mapping.predict is mapping.jvp is mapping.vjp is provider
+
+    bare = MapCapabilities(provider, domain, domain)
+    with pytest.raises(CapabilityError, match="JVP"):
+        bare.apply_jvp(x, x)
+    with pytest.raises(CapabilityError, match="VJP"):
+        bare.apply_vjp(x, x)
+
+
+def test_forward_composition_releases_intermediate_arrays(monkeypatch):
+    # Track owned stage snapshots through ArraySpace rather than process-wide RSS.
+    live = weakref.WeakValueDictionary()
+    allocate = ArraySpace.array
+
+    def tracked_array(self, value, **kwargs):
+        array = allocate(self, value, **kwargs)
+        live[id(array)] = array
+        return array
+
+    monkeypatch.setattr(ArraySpace, "array", tracked_array)
+    domain = layout()
+    counts = []
+
+    def predict(x):
+        counts.append(len(live))
+        return x + 1
+
+    stage = MapCapabilities(SimpleNamespace(predict=predict), domain, domain)
+    composed = compose_maps(*([stage] * 8))
+    np.testing.assert_array_equal(composed.predict.predict([1.0, 2.0]), [9.0, 10.0])
+    assert counts[2:] == [counts[2]] * 6
 
 
 @pytest.mark.parametrize("method", ["predict", "jvp", "vjp", "jacobian"])

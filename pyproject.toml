@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "adrkit-timeseries"
-version = "0.12.1"
+version = "0.12.2"
 description = "Численные задачи переноса, обратные задачи и обработка временных рядов"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -13,6 +13,9 @@ license-files = ["LICENSE"]
 dependencies = [
   "numpy>=2.0", "scipy>=1.18", "pandas>=2.2", "scikit-learn>=1.4",
 ]
+
+[project.urls]
+Source = "https://github.com/Aboba-gif/adrkit-timeseries"
 
 [project.optional-dependencies]
 test = ["pytest>=8", "threadpoolctl>=3"]

@@ -1,6 +1,7 @@
 """Проверки адаптеров Калмана и SoftImpute: численные ядра и привязки данных."""
 
 from dataclasses import replace
+import json
 
 import numpy as np
 import pandas as pd
@@ -69,7 +70,7 @@ def test_kalman_kernel_prediction_unchanged_and_state_is_not_mutated(mode):
         imputer.parameters,
         train.protocol_id,
         train.population_id,
-        input_layout(train),
+        json.dumps(dict(json.loads(input_layout(train)), frequency="60min"), sort_keys=True),
         np.array([[[-4.0, -5.0, -2.0, 0.3, -1.0]]]),
     )
     coefficients = state.theta.copy()

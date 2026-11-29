@@ -8,16 +8,11 @@ import numpy as np
 from scipy import sparse
 from scipy.special import exprel, gammainc, gammaln, hyp1f1
 
-from ._numeric import _contains_masked_values
+from ._numeric import _contains_masked_values, real_scalar
 
 
 def _scalar(value, name, *, nonnegative=False, positive=False):
-    raw = np.asarray(value)
-    if raw.shape != () or raw.dtype.kind not in "iuf":
-        raise ValueError(f"{name} must be a finite real scalar")
-    value = float(raw)
-    if not np.isfinite(value):
-        raise ValueError(f"{name} must be a finite real scalar")
+    value = real_scalar(value, name=name)
     if (nonnegative and value < 0) or (positive and value <= 0):
         raise ValueError(f"{name} must be {'positive' if positive else 'nonnegative'}")
     return value
@@ -58,6 +53,8 @@ def _owned(value, name, *, shape=None, nonnegative=False, xp=np):
 
 
 def _matrix(value, name, size=None, *, xp=np):
+    if _contains_masked_values(value) or np.ma.is_masked(getattr(value, "data", None)):
+        raise ValueError(f"{name} contains masked values")
     matrix_module = sparse if xp is np else import_module("cupyx.scipy.sparse")
     if (
         np.dtype(
@@ -521,7 +518,7 @@ class PositiveAffineAction:
             _scalar(step, "step", positive=True),
             _scalar(rate, "rate", positive=True),
         )
-        if isinstance(degree, (bool, np.bool_)):
+        if isinstance(degree, (bool, np.bool_)) or _contains_masked_values(degree):
             raise ValueError("degree must be an integer >=2")
         try:
             degree = index(degree)

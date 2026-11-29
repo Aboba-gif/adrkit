@@ -3,16 +3,8 @@
 from dataclasses import dataclass, replace
 import numpy as np
 from numpy.polynomial.legendre import leggauss
+from adrkit._numeric import real_array, real_scalar
 from adrkit.spaces import MatrixMap
-
-
-def _constant(value, name):
-    if isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"{name} must be a finite real constant")
-    array = np.asarray(value)
-    if array.shape != () or array.dtype.kind not in "iuf" or not np.isfinite(array):
-        raise ValueError(f"{name} must be a finite real constant")
-    return float(array)
 
 
 @dataclass(frozen=True)
@@ -39,7 +31,7 @@ class Transport:
 
     def __post_init__(self):
         for name in ("diffusion", "reaction", "footprint"):
-            object.__setattr__(self, name, _constant(getattr(self, name), name))
+            object.__setattr__(self, name, real_scalar(getattr(self, name), name=name))
         try:
             velocity = tuple(self.velocity)
         except TypeError as error:
@@ -47,7 +39,7 @@ class Transport:
         if len(velocity) != 2:
             raise ValueError("A finite real two-component velocity is required")
         object.__setattr__(
-            self, "velocity", tuple(_constant(value, "velocity") for value in velocity)
+            self, "velocity", tuple(real_scalar(value, name="velocity") for value in velocity)
         )
         if self.diffusion <= 0 or self.footprint <= 0:
             raise ValueError("Finite positive diffusion and footprint are required")
@@ -79,6 +71,8 @@ class Transport:
 
         где :math:`T` — `time_scale`.
         """
+        a = real_scalar(a, name="a")
+        time_scale = real_scalar(time_scale, name="time_scale")
         if a <= 0 or time_scale <= 0:
             raise ValueError("Positive coordinate/time scales are required")
         return replace(
@@ -92,10 +86,8 @@ class Transport:
 
 def _spatial_point(value, name):
     """Проверить конечные вещественные координаты точки на плоскости."""
-    if np.iscomplexobj(value):
-        raise ValueError(f"{name} must be real")
-    point = np.asarray(value, dtype=float)
-    if point.shape != (2,) or not np.isfinite(point).all():
+    point = real_array(value, name=name)
+    if point.shape != (2,):
         raise ValueError(f"{name} must be a finite two-component point")
     return point
 
@@ -134,10 +126,8 @@ def gaussian_kernel(lag, receiver, source, model):
     Коэффициенты :math:`D,v,\kappa` соответствуют `model.diffusion`,
     `model.velocity` и `model.reaction`.
     """
-    if np.iscomplexobj(lag):
-        raise ValueError("Lag must be real")
-    lag = np.asarray(lag, dtype=float)
-    if not np.isfinite(lag).all() or np.any(lag < 0):
+    lag = real_array(lag, name="Lag")
+    if np.any(lag < 0):
         raise ValueError("Lag must be finite and nonnegative")
     receiver = _spatial_point(receiver, "receiver")
     source = _spatial_point(source, "source")
@@ -179,16 +169,26 @@ def observation_matrix(times, receivers, source, edges, model, order=24):
     -----
     Временные интегралы ядра приближённо вычисляются квадратурой.
     Интервалы после времени наблюдения дают нулевой вклад.
+    У источника ядро быстро меняется при малых запаздываниях порядка
+    ``footprint**2 / (2 * diffusion)``. Если интервал длиннее этого масштаба,
+    проверяйте элементы матрицы с последовательным удвоением ``order``
+    до требуемой точности наблюдений. Разность двух приближений служит
+    эмпирической оценкой сходимости.
+
+    Для приёмника в точке источника, нулевой скорости и реакции, единичной
+    интенсивности на интервале [0, T] и наблюдения в момент T точный отклик
+    равен ``log1p(2 * D * T / footprint**2) / (4 * pi * D)``.
+    При D = 1 м²/с, footprint = 1 м и T = 3600 с это 0,706805 с/м².
+    Порядки 24, 96 и 192 дают соответственно 0,588354, 0,702128 и 0,706751 с/м².
     """
-    times, receivers, source, edges = map(
-        lambda x: np.asarray(x, dtype=float), (times, receivers, source, edges)
-    )
-    if times.ndim != 1 or receivers.shape != (len(times), 2) or source.shape != (2,):
+    times = real_array(times, name="times")
+    receivers = real_array(receivers, name="receivers")
+    source = _spatial_point(source, "source")
+    edges = real_array(edges, name="edges")
+    if times.ndim != 1 or receivers.shape != (len(times), 2):
         raise ValueError("Incompatible observation arrays")
     if edges.ndim != 1 or len(edges) < 2 or np.any(np.diff(edges) <= 0):
         raise ValueError("Strictly increasing bin edges are required")
-    if not all(np.isfinite(x).all() for x in (times, receivers, source, edges)):
-        raise ValueError("All observation inputs must be finite")
     if (
         isinstance(order, (bool, np.bool_))
         or not isinstance(order, (int, np.integer))

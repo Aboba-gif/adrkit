@@ -6,6 +6,7 @@ from math import prod
 import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
+from adrkit._numeric import _contains_masked_values
 from adrkit.contracts import MapCapabilities
 
 
@@ -128,7 +129,8 @@ class ArraySpace:
         Parameters
         ----------
         value : array_like
-            Вещественные значения точной формы shape.
+            Вещественные значения точной формы shape с заданными координатами
+            во всех компонентах. Скрытые маской NumPy элементы отклоняются.
         name : str, optional
             Имя входа в сообщении об ошибке.
         copy : bool, optional
@@ -141,6 +143,8 @@ class ArraySpace:
         array : ndarray
             Массив формы shape и типа dtype; единицы задаёт пространство.
         """
+        if _contains_masked_values(value):
+            raise ValueError(f"{name} contains masked values")
         if np.iscomplexobj(value):
             raise ValueError(f"{name} must be real")
         result = np.asarray(value, dtype=self.dtype)

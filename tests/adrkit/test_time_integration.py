@@ -25,6 +25,25 @@ def generator():
     return sparse.csr_matrix([[-2.0, 2.0, 0.0], [1.0, -4.0, 3.0], [0.0, 2.0, -2.0]])
 
 
+@pytest.mark.parametrize("name", ["alpha", "step", "rate", "degree"])
+def test_affine_step_rejects_masked_parameters(name):
+    parameters = dict(alpha=0.0, step=0.1, rate=5.0, degree=14)
+    parameters[name] = np.ma.array(parameters[name], mask=True)
+    with pytest.raises(ValueError, match=name):
+        PositiveAffineAction(generator(), **parameters)
+
+
+@pytest.mark.parametrize("as_sparse", [False, True])
+def test_affine_step_rejects_masked_transport_entries(as_sparse):
+    q = generator()
+    if as_sparse:
+        q.data = np.ma.array(q.data, mask=True)
+    else:
+        q = np.ma.array(q.toarray(), mask=True)
+    with pytest.raises(ValueError, match="Q contains masked values"):
+        PositiveAffineAction(q, 0.0, step=0.1, rate=5.0, degree=14)
+
+
 @pytest.mark.parametrize("distributed", [False, True])
 @pytest.mark.parametrize("beta", [0.0, 0.3])
 def test_many_tangents_match_finite_differences_scalar_actions_and_pullback(distributed, beta):

@@ -75,8 +75,10 @@ class CachedSolver(BoundedSolver):
             scaled = np.linalg.norm(matrix @ value + diagonal * value - rhs, np.inf) / scale
             if scaled <= self.residual_tolerance:
                 return value
-            if iteration == self.max_fixed_point_iterations:
-                raise RuntimeError(f"Derivative fixed-point residual failed: {scaled}")
+            if not np.isfinite(scaled) or iteration == self.max_fixed_point_iterations:
+                raise RuntimeError(
+                    f"Derivative fixed-point residual failed at time step {time_index}: {scaled}"
+                )
             value = self.cached_lu.solve(rhs - diagonal * value, trans=trans)
 
     def _solve_steps(self, contribution):

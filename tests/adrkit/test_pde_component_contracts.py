@@ -81,6 +81,20 @@ def test_bad_derivative_argument_does_not_solve(method, bad, solver_calls):
     assert not solver_calls
 
 
+def test_state_map_rejects_a_hidden_source_before_solving(solver_calls):
+    solver, load, observation = components()
+    state = state_map(solver, domain=load.codomain, codomain=observation.domain)
+    for hidden in (0.0, 100.0):
+        controls = np.ma.array([0.0, hidden, 0.0], mask=[False, True, False])
+        with pytest.raises(ValueError, match="masked"):
+            state.predict.predict(controls)
+    assert not solver_calls
+    controls = np.ma.array([0.0, 100.0, 0.0], mask=False)
+    np.testing.assert_array_equal(
+        state.predict.predict(controls), solver.solve_controls(controls).states
+    )
+
+
 @pytest.mark.parametrize("change", ["times", "points", "units", "method"])
 def test_owned_solver_is_rechecked_after_snapshot(change):
     solver, load, observation = components()

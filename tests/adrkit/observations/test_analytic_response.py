@@ -5,7 +5,12 @@ from numpy.testing import assert_allclose, assert_array_equal
 import pytest
 from scipy.integrate import quad
 
-from adrkit.backends.whole_space import Transport, WholeSpacePredictor, observation_matrix
+from adrkit.backends.whole_space import (
+    Transport,
+    WholeSpacePredictor,
+    gaussian_kernel,
+    observation_matrix,
+)
 from adrkit.observations.analytic import SensorSpec, SpatialSource, Quadrature, p1_response
 from adrkit.sources import P1Basis
 from adrkit.spaces import ArraySpace
@@ -90,6 +95,52 @@ def test_kernel_hat_quadrature_against_independent_integrals(windows):
     matrix[:] = 0
     receivers[0][:] = [999, 999]
     assert_array_equal(caps.predict.predict(theta), prediction)
+
+
+def test_whole_space_quadrature_converges_at_a_collocated_receiver():
+    transport = Transport(diffusion=1.0, velocity=(0.0, 0.0), reaction=0.0, footprint=1.0)
+    duration = 3600.0
+    exact = np.log1p(2 * transport.diffusion * duration / transport.footprint**2) / (
+        4 * np.pi * transport.diffusion
+    )
+    errors = []
+    for order in (24, 48, 96, 192):
+        matrix = observation_matrix([duration], [[0, 0]], [0, 0], [0, duration], transport, order)
+        errors.append(abs(matrix.item() / exact - 1))
+    assert all(new < old for old, new in zip(errors, errors[1:]))
+    assert errors[-1] < 8e-5
+
+
+@pytest.mark.parametrize("field", ["diffusion", "velocity", "reaction", "footprint"])
+def test_transport_requires_all_physical_coefficients(field):
+    data = dict(diffusion=1.0, velocity=(0.0, 0.0), reaction=0.0, footprint=1.0)
+    data[field] = np.ma.array(data[field], mask=True)
+    with pytest.raises(ValueError, match=field):
+        Transport(**data)
+
+
+@pytest.mark.parametrize("field", ["a", "time_scale"])
+def test_transport_requires_defined_unit_scales(field):
+    scales = dict(a=1.0, time_scale=1.0)
+    scales[field] = np.ma.array(1.0, mask=True)
+    with pytest.raises(ValueError, match=field):
+        Transport(1.0, (0.0, 0.0), 0.0, 1.0).normalized(**scales)
+
+
+@pytest.mark.parametrize("field", ["lag", "receiver", "source"])
+def test_gaussian_kernel_rejects_hidden_coordinates_and_lags(field):
+    data = dict(lag=[0.0], receiver=[1.0, 0.0], source=[0.0, 0.0])
+    data[field] = np.ma.array(data[field], mask=True)
+    with pytest.raises(ValueError, match="masked"):
+        gaussian_kernel(**data, model=Transport(1.0, (0.0, 0.0), 0.0, 1.0))
+
+
+@pytest.mark.parametrize("field", ["times", "receivers", "source", "edges", "order"])
+def test_observation_matrix_rejects_missing_inputs(field):
+    data = dict(times=[1.0], receivers=[[0.0, 0.0]], source=[0.0, 0.0], edges=[0.0, 1.0], order=24)
+    data[field] = np.ma.array(data[field], mask=True)
+    with pytest.raises(ValueError, match="masked|order"):
+        observation_matrix(**data, model=Transport(1.0, (0.0, 0.0), 0.0, 1.0))
 
 
 def test_p1_end_hats_constant_matches_p0_response_and_scale():

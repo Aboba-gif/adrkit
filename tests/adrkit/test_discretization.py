@@ -137,6 +137,36 @@ def test_strang_rejects_a_masked_interval_load(point_source):
         )
 
 
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"method": "strang-affine", "operator_tolerance": 1e-13},
+        {"method": "backward-euler", "residual_tolerance": 1e-11},
+    ],
+)
+@pytest.mark.parametrize("hidden", [0.0, 1.0])
+def test_time_integrators_reject_masked_reaction_coefficients(settings, hidden):
+    mesh = spatial_discretization("rectangle-upwind", (-1, 1, -1, 1), 0.5)
+    space = mesh.assemble(medium(1.0), time_steps=1)
+    method = time_integrator(settings, device="cpu")
+    plan = method.plan(space, [(0.1, 0.1), (0.0, 0.0), (0.0, 0.0)])
+    action = method.prepare(space, (0.1, 0.0, 0.0, 0.0), plan=plan)
+    with pytest.raises(ValueError, match="beta must be a finite real scalar"):
+        method.solve(
+            action,
+            space.initial_state,
+            [0.0],
+            beta=np.ma.array(hidden, mask=True),
+            load=space.load,
+        )
+    # An array with no masked entries is a valid scalar input.
+    normal = method.solve(action, space.initial_state, [0.0], beta=hidden, load=space.load)
+    unmasked = method.solve(
+        action, space.initial_state, [0.0], beta=np.ma.array(hidden, mask=False), load=space.load
+    )
+    np.testing.assert_array_equal(unmasked.states, normal.states)
+
+
 def test_discretization_checks_unknown_or_masked_physical_inputs():
     with pytest.raises(ValueError, match="masked"):
         spatial_discretization(

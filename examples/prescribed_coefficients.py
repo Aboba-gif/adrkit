@@ -89,13 +89,12 @@ def main():
     mapping = forcing_state_map(solver, domain=source_space, codomain=state_space)
     random = np.random.default_rng(23)
     direction, cotangent = random.normal(size=forcing.shape), random.normal(size=forcing.shape)
-    jvp = mapping.jvp.jvp(forcing, direction)
-    vjp = mapping.vjp.vjp(forcing, cotangent)
+    jvp = mapping.apply_jvp(forcing, direction)
+    vjp = mapping.apply_vjp(forcing, cotangent)
     left, right = np.vdot(jvp, cotangent), np.vdot(direction, vjp)
     eps = 1e-5
     finite_difference = (
-        mapping.predict.predict(forcing + eps * direction)
-        - mapping.predict.predict(forcing - eps * direction)
+        mapping(forcing + eps * direction) - mapping(forcing - eps * direction)
     ) / (2 * eps)
     report = dict(
         purpose="Расчёт с заданными коэффициентами; производные по аддитивному источнику",

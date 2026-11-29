@@ -10,27 +10,32 @@ from operator import index
 import numpy as np
 from scipy.special import erf, erfcx
 
+from adrkit._numeric import _contains_masked_values
 from adrkit.coefficients import is_scalar_constant
 from adrkit.spaces import matrix_map
 
 
+def _time_coordinates(value, name):
+    if _contains_masked_values(value):
+        raise ValueError(f"{name} contains masked values")
+    if np.iscomplexobj(value):
+        raise ValueError(f"{name} must be real")
+    return np.asarray(value, dtype=float)
+
+
 def _integration_endpoints(left, right):
-    if np.iscomplexobj(left) or np.iscomplexobj(right):
-        raise ValueError("Integration endpoints must be real")
     left, right = np.broadcast_arrays(
-        np.asarray(left, dtype=float), np.asarray(right, dtype=float)
+        _time_coordinates(left, "Left endpoint"), _time_coordinates(right, "Right endpoint")
     )
     if not np.isfinite(left).all() or not np.isfinite(right).all() or np.any(left > right):
         raise ValueError("Integration endpoints must be finite and ordered")
     return left, right
 
 
-def _gaussian_integrals(left, right, centers, width):
-    """Интегралы ненормированных гауссиан, включая хвосты и короткие интервалы."""
-    left, right = left[..., None], right[..., None]
+def _gaussian_integrals(start, stop, span, width):
+    """Интегралы гауссиан по стандартизованным границам и физической длине интервала."""
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        start, stop = (left - centers) / width, (right - centers) / width
-        span = np.broadcast_to(right - left, start.shape)
+        span = np.broadcast_to(span, start.shape)
         half = span / width * 0.5
         near, far = np.maximum(start, -stop), np.maximum(stop, -start)
         crosses_center = near < 0
@@ -58,7 +63,7 @@ def _gaussian_integrals(left, right, centers, width):
         h2, mh2 = h**2, (m * h) ** 2
         mean = 1 + (mh2 - h2) / 6 + (mh2**2 - 6 * mh2 * h2 + 3 * h2**2) / 120
         areas[narrow] = np.exp(np.log(span[narrow]) - 0.5 * m**2) * mean
-    return np.where(left == right, 0.0, areas)
+    return np.where(span == 0.0, 0.0, areas)
 
 
 @dataclass(frozen=True, init=False)
@@ -89,12 +94,15 @@ class GaussianBasis:
     include_constant: bool
 
     def __init__(self, centers, width, *, time_unit, include_constant=True):
-        if np.iscomplexobj(centers):
-            raise ValueError("Gaussian centers must be real")
-        centers = np.asarray(centers, dtype=float)
+        centers = _time_coordinates(centers, "Gaussian centers")
         if centers.ndim != 1 or not np.isfinite(centers).all():
             raise ValueError("Gaussian centers must be a finite vector")
-        if not is_scalar_constant(width) or not np.isfinite(width) or width <= 0:
+        if (
+            np.ma.is_masked(width)
+            or not is_scalar_constant(width)
+            or not np.isfinite(width)
+            or width <= 0
+        ):
             raise ValueError("Gaussian width must be finite and positive")
         if not isinstance(time_unit, str) or not time_unit.strip():
             raise ValueError("Gaussian basis requires an explicit time unit")
@@ -128,9 +136,7 @@ class GaussianBasis:
         values : ndarray, shape (m, size)
             Безразмерные значения в порядке центров.
         """
-        if np.iscomplexobj(times):
-            raise ValueError("Sample times must be real")
-        times = np.asarray(times, dtype=float)
+        times = _time_coordinates(times, "Sample times")
         if times.ndim != 1 or not np.isfinite(times).all():
             raise ValueError("Sample times must be a finite vector")
         values = np.exp(-0.5 * ((times[:, None] - self.centers) / self.width) ** 2)
@@ -152,9 +158,14 @@ class GaussianBasis:
             Интегралы в time_unit; последняя ось следует функциям базиса.
         """
         left, right = _integration_endpoints(left, right)
-        values = _gaussian_integrals(left, right, self.centers, self.width)
+        centers = self.centers
+        with np.errstate(over="ignore"):
+            start = (left[..., None] - centers) / self.width
+            stop = (right[..., None] - centers) / self.width
+            span = (right - left)[..., None]
+        values = _gaussian_integrals(start, stop, span, self.width)
         if self.include_constant:
-            values = np.concatenate(((right - left)[..., None], values), axis=-1)
+            values = np.concatenate((span, values), axis=-1)
         return values
 
     def gram(self, left, right):
@@ -180,12 +191,25 @@ class GaussianBasis:
         if left.ndim or right.ndim:
             raise ValueError("Gram endpoints must be scalars")
         centers = self.centers
-        midpoints = centers[:, None] / 2 + centers[None, :] / 2
-        separation = (centers[:, None] / 2 - centers[None, :] / 2) / self.width
-        products = _gaussian_integrals(left, right, midpoints, self.width / np.sqrt(2))
+        product_width = self.width / np.sqrt(2.0)
+
+        def product_limit(endpoint):
+            # (t - (mu_i + mu_j)/2) / product_width. Среднее абсолютных центров
+            # может лежать между двумя соседними числами FP64 эпохи наблюдений.
+            half_distances = (endpoint / 2 - centers / 2) / product_width
+            return half_distances[:, None] + half_distances[None, :]
+
+        with np.errstate(over="ignore", invalid="ignore"):
+            separation = (centers[:, None] / 2 - centers[None, :] / 2) / self.width
+            products = _gaussian_integrals(
+                product_limit(left), product_limit(right), right - left, product_width
+            )
+            weights = np.exp(-(separation**2))
         result = np.empty((self.size, self.size))
         offset = int(self.include_constant)
-        result[offset:, offset:] = np.exp(-(separation**2)) * products
+        result[offset:, offset:] = np.multiply(
+            weights, products, out=np.zeros_like(products), where=weights > 0
+        )
         if self.include_constant:
             result[:, 0] = result[0, :] = self.integrals(left, right)
         return result
@@ -221,15 +245,15 @@ def hat_matrix(times, knots):
     За крайними узлами продолжаются постоянные крайние значения.
     Это поведение отличается от ограниченного интервала P1Basis.
     """
+    times = _time_coordinates(times, "Sample times")
+    knots = _time_coordinates(knots, "P1 knots")
     eye = np.eye(len(knots))
     return np.column_stack([np.interp(times, knots, column) for column in eye])
 
 
 def _p1_knots(knots):
     """Проверить и преобразовать конечные возрастающие узлы P1."""
-    if np.iscomplexobj(knots):
-        raise ValueError("P1 knots must be real")
-    knots = np.asarray(knots, dtype=float)
+    knots = _time_coordinates(knots, "P1 knots")
     if (
         knots.ndim != 1
         or len(knots) < 2
@@ -271,7 +295,11 @@ def h1_gram(knots, time_scale):
     Знак масштаба не влияет на матрицу, поскольку используется его квадрат.
     """
     knots = _p1_knots(knots)
-    if not is_scalar_constant(time_scale) or not np.isfinite(time_scale):
+    if (
+        np.ma.is_masked(time_scale)
+        or not is_scalar_constant(time_scale)
+        or not np.isfinite(time_scale)
+    ):
         raise ValueError("time_scale must be a finite real scalar")
     result = np.zeros((len(knots), len(knots)))
     for j, length in enumerate(np.diff(knots)):
@@ -326,9 +354,7 @@ class P1Basis:
         return len(self._knots)
 
     def _intervals(self, times):
-        if np.iscomplexobj(times):
-            raise ValueError("Sample times must be real")
-        times = np.asarray(times, dtype=float)
+        times = _time_coordinates(times, "Sample times")
         if (
             times.ndim != 1
             or not np.isfinite(times).all()
@@ -498,11 +524,7 @@ class ShiftedBasis:
     def __init__(self, basis, origin, *, time_unit, extension="native", interval=None):
         if not isinstance(time_unit, str) or not time_unit.strip():
             raise ValueError("A shifted basis requires an explicit time unit")
-        if (
-            np.ma.isMaskedArray(origin)
-            or not is_scalar_constant(origin)
-            or not np.isfinite(origin)
-        ):
+        if np.ma.is_masked(origin) or not is_scalar_constant(origin) or not np.isfinite(origin):
             raise ValueError("The time origin must be a finite real scalar")
         if not isinstance(extension, str) or extension not in ("native", "zero", "constant"):
             raise ValueError("extension must be 'native', 'zero', or 'constant'")
@@ -511,9 +533,7 @@ class ShiftedBasis:
                 raise ValueError("The native extension does not accept an interval")
             limits = None
         else:
-            if np.ma.isMaskedArray(interval) or np.iscomplexobj(interval):
-                raise ValueError("An extension requires a finite increasing interval")
-            limits = np.asarray(interval, dtype=float)
+            limits = _time_coordinates(interval, "Extension interval")
             if limits.shape != (2,) or not np.isfinite(limits).all() or limits[0] >= limits[1]:
                 raise ValueError("An extension requires a finite increasing interval")
             limits = tuple(limits.tolist())
@@ -568,9 +588,7 @@ class ShiftedBasis:
         return self._size
 
     def _local(self, values):
-        if np.ma.isMaskedArray(values) or np.iscomplexobj(values):
-            raise ValueError("Shifted sample times must be finite real values")
-        values = np.array(values, dtype=float, copy=True)
+        values = _time_coordinates(values, "Shifted sample times")
         if not np.isfinite(values).all():
             raise ValueError("Shifted sample times must be finite real values")
         with np.errstate(over="raise", invalid="raise"):
@@ -578,7 +596,7 @@ class ShiftedBasis:
 
     def _evaluate(self, method, *arguments, shape):
         result = getattr(self._basis, method)(*arguments)
-        if np.ma.isMaskedArray(result) or np.iscomplexobj(result):
+        if _contains_masked_values(result) or np.iscomplexobj(result):
             raise ValueError(f"The child basis {method} must return finite real values")
         result = np.array(result, dtype=float, copy=True)
         if result.shape != shape or not np.isfinite(result).all():
@@ -586,8 +604,6 @@ class ShiftedBasis:
         return result
 
     def _endpoints(self, left, right):
-        if np.ma.isMaskedArray(left) or np.ma.isMaskedArray(right):
-            raise ValueError("Integration endpoints must be explicit finite values")
         left, right = _integration_endpoints(left, right)
         return self._local(left), self._local(right)
 
@@ -902,10 +918,17 @@ def matrix_source_map(matrix, *, scale, domain, codomain):
     :math:`a` — входные коэффициенты, :math:`q` — значения источника.
     Согласованность численных единиц матрицы и масштаба задаёт вызывающий код.
     """
-    if isinstance(scale, (bool, np.bool_)) or not np.isfinite(scale) or scale <= 0:
+    if (
+        np.ma.is_masked(scale)
+        or isinstance(scale, (bool, np.bool_))
+        or not np.isfinite(scale)
+        or scale <= 0
+    ):
         raise ValueError("Source scale must be finite and positive")
     if len(domain.shape) != 1 or len(codomain.shape) != 1:
         raise ValueError("Source maps require coefficient and control vectors")
+    if _contains_masked_values(matrix):
+        raise ValueError("Source matrix contains masked values")
     if np.iscomplexobj(matrix):
         raise ValueError("Source matrix must be real")
     return matrix_map(
@@ -937,7 +960,7 @@ def sampled_source_map(basis, times, *, scale, domain, codomain):
     --------
     adrkit.loads.IntervalAverageLoad : Средняя нагрузка по временным шагам.
     """
-    times = np.array(times, dtype=float, copy=True)
+    times = _time_coordinates(times, "Sampling times").copy()
     if times.ndim != 1 or not np.isfinite(times).all():
         raise ValueError("Sampling times must be a finite vector")
     if codomain.coordinates != (tuple(times.tolist()),):

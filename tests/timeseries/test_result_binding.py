@@ -106,6 +106,34 @@ def test_foreign_population_rejected_even_with_equal_panel(metadata):
         evaluate_metrics(foreign.truth, result)
 
 
+@pytest.mark.parametrize("frequency", ["24h", "12h"])
+def test_pipeline_compares_elapsed_frequency_across_populations(frequency):
+    _, calibration = population(
+        kind="calibration",
+        population_id="cal",
+        hide_all=False,
+        changes=dict(start="2020-01-01", stop="2020-01-04", frequency="1D"),
+    )
+    _, test = population(
+        hide_all=False,
+        changes=dict(start="2020-01-05", stop="2020-01-08", frequency=frequency),
+    )
+    pipeline = build_pipeline(
+        dict(
+            protocol_id="binding",
+            seed=1,
+            imputer=dict(kind="linear", parameters=dict(edge_policy="abstain")),
+        )
+    )
+    if frequency == "12h":
+        with pytest.raises(DataContractError, match="axis/clock/units"):
+            pipeline.run(train=None, calibration=calibration, test=test)
+    else:
+        result = pipeline.run(train=None, calibration=calibration, test=test)
+        np.testing.assert_array_equal(result.test.prediction, test.inputs.values)
+        assert test.inputs.spec.to_dict()["frequency"] == frequency
+
+
 def test_result_constructor_requires_explicit_metadata_and_owns_arrays():
     panel, pop = population()
     with pytest.raises(TypeError):

@@ -25,6 +25,83 @@ class PolynomialBasis:
         return np.column_stack((np.ones_like(times), times, times**2))
 
 
+@pytest.mark.parametrize("hidden", [0.25, 0.75])
+@pytest.mark.parametrize(
+    "basis",
+    [
+        GaussianBasis([0, 1], 0.5, time_unit="s"),
+        P1Basis([0, 1], time_unit="s"),
+        ShiftedBasis(P1Basis([0, 1], time_unit="s"), 0, time_unit="s"),
+    ],
+)
+def test_basis_rejects_masked_samples_and_endpoints(basis, hidden):
+    sample = np.ma.array([hidden], mask=True)
+    endpoint = sample.reshape(())
+    for operation in (basis.integrals, basis.gram):
+        with pytest.raises(ValueError, match="masked"):
+            operation(endpoint, 1)
+        with pytest.raises(ValueError, match="masked"):
+            operation(0, endpoint)
+        np.testing.assert_array_equal(operation(np.ma.array(hidden), 1), operation(hidden, 1))
+    with pytest.raises(ValueError, match="masked"):
+        basis.values(sample)
+    np.testing.assert_array_equal(basis.values(np.ma.array([hidden])), basis.values([hidden]))
+
+
+@pytest.mark.parametrize("hidden", [0.25, 0.75])
+def test_built_in_source_coordinates_and_scales_reject_masked_parameters(hidden):
+    coordinates = np.array([0.0, hidden, 1.0])
+    masked = np.ma.array(coordinates, mask=[False, True, False])
+    for create in (
+        lambda x: GaussianBasis(x, 0.5, time_unit="s"),
+        lambda x: P1Basis(x, time_unit="s"),
+    ):
+        with pytest.raises(ValueError, match="masked"):
+            create(masked)
+        assert create(np.ma.array(coordinates)).to_record() == create(coordinates).to_record()
+    for make in (
+        lambda w: GaussianBasis([0, 1], w, time_unit="s").width,
+        lambda w: source_module.h1_gram([0, 1], w),
+    ):
+        with pytest.raises(ValueError):
+            make(np.ma.array(hidden, mask=True))
+        np.testing.assert_array_equal(make(np.ma.array(hidden)), make(hidden))
+
+
+def test_sampled_source_map_preserves_masks_until_validation():
+    times = np.array([0.25, 0.75])
+    domain = ArraySpace((3,), axes=("coefficient",), coordinates=((0, 1, 2),), units="1")
+    output = ArraySpace((2,), axes=("time",), coordinates=(times,), units="kg/s")
+    options = dict(scale=1.0, domain=domain, codomain=output)
+    with pytest.raises(ValueError, match="masked"):
+        sampled_source_map(PolynomialBasis(), np.ma.array(times, mask=[True, False]), **options)
+    invalid_matrix = SimpleNamespace(
+        values=lambda t: np.ma.masked_array(np.ones((2, 3)), mask=True)
+    )
+    with pytest.raises(ValueError, match="masked"):
+        sampled_source_map(invalid_matrix, times, **options)
+    with pytest.raises(ValueError, match="scale"):
+        sampled_source_map(
+            PolynomialBasis(),
+            times,
+            domain=domain,
+            codomain=output,
+            scale=np.ma.array(2, mask=True),
+        )
+    mapping = sampled_source_map(PolynomialBasis(), np.ma.array(times), **options)
+    np.testing.assert_array_equal(mapping([0, 1, 0]), times)
+
+
+def test_shifted_basis_checks_nested_extension_endpoints_before_conversion():
+    basis = P1Basis([0, 1], time_unit="s")
+    with pytest.raises(ValueError, match="masked"):
+        ShiftedBasis(
+            basis, 0, time_unit="s", extension="zero", interval=[np.ma.array(0, mask=True), 1]
+        )
+    shifted = ShiftedBasis(basis, 0, time_unit="s", extension="zero", interval=np.ma.array([0, 1]))
+    assert shifted.interval == (0.0, 1.0)
+
+
 def test_external_basis_scale_duality_and_owned_samples():
     times = np.array([0.0, 0.25, 1.5, 2.0])
     domain = ArraySpace((3,), axes=("coefficient",), coordinates=((0, 1, 2),), units="1")
@@ -122,6 +199,43 @@ def test_gaussian_tail_gram_with_constant_matches_quadrature(left, right):
     np.testing.assert_allclose(gram, expected, rtol=3e-14, atol=0)
     root = gram_root(gram, basis.size)
     np.testing.assert_allclose(root.T @ root, expected, rtol=3e-14, atol=0)
+
+
+@pytest.mark.parametrize("epoch", [-1_700_000_000.0, 1_700_000_000.0])
+@pytest.mark.parametrize("include_constant", [False, True])
+def test_gaussian_product_gram_is_invariant_under_epoch_translation(epoch, include_constant):
+    from scipy.integrate import quad
+
+    # Границы и центры представимы точно; у двух средних центров полусумма
+    # находится между соседними числами FP64 при переносе к |epoch|.
+    tick = np.spacing(abs(epoch))
+    centers = np.array([-16.0, 0.0, 3.0, 40.0])
+    local = GaussianBasis(
+        centers * tick, 4 * tick, time_unit="s", include_constant=include_constant
+    )
+    shifted = GaussianBasis(
+        epoch + centers * tick, 4 * tick, time_unit="s", include_constant=include_constant
+    )
+    gram = shifted.gram(epoch, epoch + 32 * tick)
+    np.testing.assert_array_equal(gram, local.gram(0.0, 32 * tick))
+
+    # В локальных тиках узлы независимой квадратуры сохраняют своё разрешение.
+    def value(index, t):
+        if include_constant and index == 0:
+            return 1.0
+        return np.exp(-0.5 * ((t - centers[index - int(include_constant)]) / 4) ** 2)
+
+    exact = np.empty_like(gram)
+    for i in range(shifted.size):
+        for j in range(shifted.size):
+            exact[i, j] = (
+                tick * quad(lambda t: value(i, t) * value(j, t), 0, 32, epsabs=0, epsrel=1e-13)[0]
+            )
+    np.testing.assert_allclose(gram, exact, rtol=5e-14, atol=0)
+    np.testing.assert_allclose(
+        np.linalg.eigvalsh(gram), np.linalg.eigvalsh(exact), atol=1e-14 * np.linalg.norm(exact, 2)
+    )
+    gram_root(gram, shifted.size)
 
 
 @pytest.mark.parametrize("left", [-6.0, 0.5, 6.0])

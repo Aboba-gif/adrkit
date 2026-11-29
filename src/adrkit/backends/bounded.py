@@ -779,6 +779,8 @@ class BoundedSolver(BoundedResidual):
     Для постоянной линейной модели используется одно разложение LU.
     Неконечная правая часть, неконечное решение или превышение
     residual_tolerance на линейном шаге приводят к RuntimeError с индексом шага.
+    Касательная и сопряжённая задачи также сообщают индекс шага, если правая часть,
+    решение или градиент нагрузки выходят за диапазон float64.
     Нелинейные шаги решаются методом Ньютона с уменьшением длины шага.
     Настройки initial_guess должны оставаться неизменными во время
     использования решателя и его снимков.
@@ -942,6 +944,16 @@ class BoundedSolver(BoundedResidual):
         )
         return lu.solve(rhs, trans="T" if transpose else "N")
 
+    def _derivative_step(self, rhs, at_state, n, *, transpose=False):
+        if not np.isfinite(rhs).all():
+            raise RuntimeError(
+                f"Derivative solve failed at time step {n}: non-finite right-hand side"
+            )
+        result = self._derivative_solve(rhs, at_state, transpose=transpose, time_index=n)
+        if not np.isfinite(result).all():
+            raise RuntimeError(f"Derivative solve failed at time step {n}: non-finite solution")
+        return result
+
     def tangent_controls(self, forward, controls):
         """Применить производную состояния по точечному источнику.
 
@@ -962,11 +974,7 @@ class BoundedSolver(BoundedResidual):
         if self.load is None:
             raise CapabilityError("No point source configured; use tangent_forcing")
         controls = self._control_array(controls)
-        states = np.zeros_like(forward.states)
-        for n in range(self.nt):
-            rhs = states[n] + self.dt * self.load * controls[n + 1]
-            states[n + 1] = self._derivative_solve(rhs, forward.states[n + 1], time_index=n)
-        return states
+        return self._tangent_steps(forward, lambda k: self.dt * self.load * controls[k])
 
     def tangent_forcing(self, forward, forcing):
         """Применить производную состояния по распределённой нагрузке.
@@ -986,10 +994,14 @@ class BoundedSolver(BoundedResidual):
             уравнения.
         """
         forcing = self._forcing_array(forcing)
+        return self._tangent_steps(forward, lambda k: self.dt * forcing[k])
+
+    def _tangent_steps(self, forward, contribution):
         states = np.zeros_like(forward.states)
-        for n in range(self.nt):
-            rhs = states[n] + self.dt * forcing[n + 1]
-            states[n + 1] = self._derivative_solve(rhs, forward.states[n + 1], time_index=n)
+        with np.errstate(over="ignore", invalid="ignore"):
+            for n in range(self.nt):
+                rhs = states[n] + contribution(n + 1)
+                states[n + 1] = self._derivative_step(rhs, forward.states[n + 1], n)
         return states
 
     def adjoint_controls(self, forward, state_derivative):
@@ -1015,16 +1027,7 @@ class BoundedSolver(BoundedResidual):
         """
         if self.load is None:
             raise CapabilityError("No point source configured; use adjoint_forcing")
-        state_derivative = real_array(state_derivative, name="State cotangent")
-        if state_derivative.shape != forward.states.shape:
-            raise ValueError("State cotangent must match the trajectory.")
-        lam = state_derivative[-1].copy()
-        gradient = np.zeros(self.nt + 1)
-        for n in range(self.nt - 1, -1, -1):
-            dual = self._derivative_solve(lam, forward.states[n + 1], transpose=True, time_index=n)
-            gradient[n + 1] = self.dt * np.dot(self.load, dual)
-            lam = state_derivative[n] + dual
-        return gradient
+        return self._adjoint_steps(forward, state_derivative, point_source=True)
 
     def adjoint_forcing(self, forward, state_derivative):
         """Перенести ковектор состояния к распределённой нагрузке.
@@ -1047,13 +1050,23 @@ class BoundedSolver(BoundedResidual):
         Транспонирование определяется евклидовым скалярным произведением
         координат состояния и нагрузки.
         """
-        state_derivative = self._forcing_array(state_derivative)
-        lam = state_derivative[-1].copy()
-        gradient = np.zeros_like(forward.states)
-        for n in range(self.nt - 1, -1, -1):
-            dual = self._derivative_solve(lam, forward.states[n + 1], transpose=True, time_index=n)
-            gradient[n + 1] = self.dt * dual
-            lam = state_derivative[n] + dual
+        return self._adjoint_steps(forward, state_derivative, point_source=False)
+
+    def _adjoint_steps(self, forward, state_derivative, *, point_source):
+        state_derivative = real_array(state_derivative, name="State cotangent")
+        if state_derivative.shape != forward.states.shape:
+            raise ValueError("State cotangent must match the trajectory.")
+        gradient = np.zeros(self.nt + 1) if point_source else np.zeros_like(forward.states)
+        dual = 0.0
+        with np.errstate(over="ignore", invalid="ignore"):
+            for n in range(self.nt - 1, -1, -1):
+                rhs = state_derivative[n + 1] + dual
+                dual = self._derivative_step(rhs, forward.states[n + 1], n, transpose=True)
+                gradient[n + 1] = self.dt * (np.dot(self.load, dual) if point_source else dual)
+                if not np.isfinite(gradient[n + 1]).all():
+                    raise RuntimeError(
+                        f"Adjoint solve failed at time step {n}: non-finite gradient"
+                    )
         return gradient
 
     def snapshot(self):

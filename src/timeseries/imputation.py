@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 
 import numpy as np
 import pandas as pd
@@ -211,7 +212,6 @@ def validate_imputer_spec(spec, *, families=None):
     Выбранное семейство проверяет смысл параметров. Конструктор метода
     и вычисления с данными на этом этапе не вызываются.
     """
-    import json
     from .contracts import DataContractError, closed, text
 
     closed(spec, {"kind", "parameters"}, where="imputer")
@@ -448,15 +448,14 @@ def input_layout(inputs):
     layout : str
         JSON с ``sites``, ``channels``, ``units``, ``frequency``, ``origin``, ``clock``,
         ``timezone`` и ``calendar``; ``start``/``stop`` и идентификаторы выборки не
-        входят.
+        входят. Длительность шага записана в формате ISO 8601.
     """
-    import json
     from .contracts import DataContractError, MaskedInputs
 
     if not isinstance(inputs, MaskedInputs):
         raise DataContractError("expected MaskedInputs, never panel/truth")
     layout = inputs.spec.to_dict()
-    return json.dumps(
+    return _layout_key(
         {
             key: layout[key]
             for key in (
@@ -469,9 +468,25 @@ def input_layout(inputs):
                 "timezone",
                 "calendar",
             )
-        },
-        sort_keys=True,
+        }
     )
+
+
+def _layout_key(fields):
+    frequency = fields["frequency"]
+    if not isinstance(frequency, str):
+        raise ValueError("frequency must describe a duration")
+    return json.dumps(dict(fields, frequency=pd.Timedelta(frequency).isoformat()), sort_keys=True)
+
+
+def _matches_fitted_layout(saved, expected):
+    if saved == expected:
+        return True
+    # До 0.12.2 обученные модели хранили исходное написание шага.
+    try:
+        return _layout_key(json.loads(saved)) == expected
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def _imputation_result(inputs, prediction, uncertainty=None):
@@ -616,7 +631,7 @@ class KalmanImputer:
             not isinstance(fitted, KalmanState)
             or fitted.parameters != self.parameters
             or fitted.protocol_id != inputs.protocol_id
-            or fitted.layout != layout
+            or not _matches_fitted_layout(fitted.layout, layout)
             or fitted.theta.shape != (*inputs.values.shape[1:], 5)
         ):
             raise DataContractError("Kalman fitted state binding mismatch")
@@ -1123,7 +1138,7 @@ class HGBImputer:
             not isinstance(fitted, HGBState)
             or fitted.parameters != self.parameters
             or fitted.protocol_id != inputs.protocol_id
-            or fitted.layout != input_layout(inputs)
+            or not _matches_fitted_layout(fitted.layout, input_layout(inputs))
             or len(fitted._models) != inputs.values.shape[1]
             or fitted.features is not self.features
             or fitted.feature_context != self.feature_context

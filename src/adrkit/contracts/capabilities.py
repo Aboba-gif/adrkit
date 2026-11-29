@@ -231,6 +231,12 @@ class MapCapabilities:
     jacobian : Jacobian or None, optional
         Явно предоставленная полная матрица производной в порядке C.
         Наличие одноимённого метода само по себе способность не объявляет.
+
+    Notes
+    -----
+    Вызовы ``mapping(x)``, ``mapping.apply_jvp(at, h)`` и
+    ``mapping.apply_vjp(at, z)`` делегируют операции указанным поставщикам.
+    Объекты поставщиков доступны в ``predict``, ``jvp`` и ``vjp``.
     """
 
     predict: Predict
@@ -242,6 +248,20 @@ class MapCapabilities:
 
     def __post_init__(self) -> None:
         require_capability(self.predict, operation="predict", consumer="map")
+
+    def __call__(self, x: Any) -> Any:
+        """Вычислить прогноз из domain в codomain через объявленного поставщика."""
+        return self.predict.predict(x)
+
+    def apply_jvp(self, at: Any, direction: Any) -> Any:
+        """Применить производную в точке at к направлению из domain."""
+        operation = require_capability(self.jvp, operation="JVP", consumer="map")
+        return operation.jvp(at, direction)
+
+    def apply_vjp(self, at: Any, cotangent: Any) -> Any:
+        """Перенести координатный ковектор из codomain в domain в точке at."""
+        operation = require_capability(self.vjp, operation="VJP", consumer="map")
+        return operation.vjp(at, cotangent)
 
 
 @dataclass(frozen=True)

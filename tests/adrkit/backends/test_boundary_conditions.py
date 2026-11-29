@@ -113,6 +113,60 @@ def test_masked_loads_and_load_directions_never_enter_the_state_equation(point_s
         tangent(forward, forcing)
 
 
+@pytest.mark.parametrize("factory", [BoundedSolver, CachedSolver])
+@pytest.mark.parametrize("point_source", [False, True])
+def test_tangent_rejects_overflow_in_a_step_load(factory, point_source):
+    horizon = 1.0 if point_source else 2.0
+    solver = factory(
+        model(diffusion=1.0, velocity=(0.0, 0.0), horizon=horizon, source_position=(0.0, 0.0)),
+        interior_points=5,
+        time_steps=1,
+    )
+    forward = solver.solve_controls([0.0, 0.0])
+    direction = np.zeros(2) if point_source else np.zeros_like(forward.states)
+    direction[1] = 1e308
+    tangent = solver.tangent_controls if point_source else solver.tangent_forcing
+    with pytest.raises(RuntimeError, match="time step 0: non-finite right-hand side"):
+        tangent(forward, direction)
+
+
+@pytest.mark.parametrize("point_source", [False, True])
+def test_adjoint_checks_gradient_after_projection_and_time_scaling(point_source):
+    solver = BoundedSolver(
+        model(diffusion=1e-12, velocity=(0.0, 0.0), horizon=4, source_position=(0.0, 0.0)),
+        interior_points=5,
+        time_steps=1,
+    )
+    forward = solver.solve_controls([0.0, 0.0])
+    cotangent = np.zeros_like(forward.states)
+    cotangent[-1] = 9e307
+    adjoint = solver.adjoint_controls if point_source else solver.adjoint_forcing
+    with pytest.raises(RuntimeError, match="time step 0: non-finite gradient"):
+        adjoint(forward, cotangent)
+
+
+def test_adjoint_rejects_overflow_in_accumulated_state_cotangent():
+    solver = BoundedSolver(
+        model(diffusion=1e-12, velocity=(0.0, 0.0), horizon=0.5), interior_points=5, time_steps=2
+    )
+    forward = solver.solve_forcing(np.zeros((3, solver.size)))
+    cotangent = np.full_like(forward.states, 1e308)
+    with pytest.raises(RuntimeError, match="time step 0: non-finite right-hand side"):
+        solver.adjoint_forcing(forward, cotangent)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_derivative_rejects_nonfinite_linear_solve(monkeypatch, transpose):
+    solver = BoundedSolver(model(), interior_points=3, time_steps=1)
+    direction = np.zeros((2, solver.size))
+    forward = solver.solve_forcing(direction)
+    lu = SimpleNamespace(solve=lambda rhs, trans: np.full_like(rhs, np.nan))
+    monkeypatch.setattr(solver, "linear_lu", lu)
+    derivative = solver.adjoint_forcing if transpose else solver.tangent_forcing
+    with pytest.raises(RuntimeError, match="time step 0: non-finite solution"):
+        derivative(forward, direction)
+
+
 def test_neumann_cosine_mode_matches_discrete_backward_euler():
     diffusion = 0.12
     solver = BoundedSolver(

@@ -40,4 +40,11 @@ jobs:
               assert Path(module.__file__).resolve() == installed.resolve()
           PY
           "$python" -I -X utf8 -m doctest "$GITHUB_WORKSPACE/README.md"
+          for script in "$GITHUB_WORKSPACE"/examples/*.py; do
+            args=()
+            if [[ ${script##*/} == configuration.py ]]; then
+              args=(--config "$GITHUB_WORKSPACE/examples/configuration.json")
+            fi
+            "$python" -I "$script" "${args[@]}"
+          done
           "$python" -I -m pytest -q "$GITHUB_WORKSPACE/tests"

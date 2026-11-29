@@ -1,6 +1,7 @@
 """Признаки строятся после скрытия контрольных значений и сохраняют объявленный порядок численных столбцов."""
 
 from dataclasses import replace
+import json
 
 import numpy as np
 import pandas as pd
@@ -296,6 +297,26 @@ def test_custom_hgb_features_fit_once_on_signed_visible_targets():
             {**spec, "parameters": {**estimator_parameters(), "lags": [1]}},
             families={"temperature_hgb": family},
         )
+
+
+def test_hgb_predict_accepts_legacy_equivalent_frequency_and_rejects_another_step():
+    _, train, _ = inputs(kind="train")
+    _, heldout, _ = inputs(kind="test")
+    imputer = HGBImputer(
+        HGBEstimatorParameters(**estimator_parameters()), features=calendar_features(["hour"])
+    )
+    with threadpool_limits(limits=1):
+        state = imputer.fit(train, rng=np.random.default_rng(17))
+        reference = imputer.predict(heldout, fitted=state)
+        layout = json.loads(state.layout)
+        previous = replace(
+            state, layout=json.dumps(dict(layout, frequency="60min"), sort_keys=True)
+        )
+        result = imputer.predict(heldout, fitted=previous)
+        np.testing.assert_array_equal(result.prediction, reference.prediction)
+        different = replace(state, layout=json.dumps(dict(layout, frequency="2h"), sort_keys=True))
+        with pytest.raises(DataContractError, match="HGB fitted state binding mismatch"):
+            imputer.predict(heldout, fitted=different)
 
 
 def test_custom_hgb_rejects_false_causal_configuration_without_fit():

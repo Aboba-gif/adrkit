@@ -195,11 +195,11 @@ def main():
     point = np.array([0.4, 0.6, 0.8])
     t = times / 2
     expected = point[0] * (1 - t) ** 2 + 2 * point[1] * t * (1 - t) + point[2] * t**2
-    np.testing.assert_allclose(mapping.predict.predict(point), expected, rtol=1e-14)
+    np.testing.assert_allclose(mapping(point), expected, rtol=1e-14)
     np.testing.assert_allclose(basis.integrals(0.0, 2.0), np.full(basis.size, 2 / 3))
     restored = source_basis_from_record(basis.to_record())
     np.testing.assert_allclose(restored.gram(0.0, 2.0), basis.gram(0.0, 2.0))
-    print(mapping.predict.predict(point))
+    print(mapping(point))
 
 
 if __name__ == "__main__":
